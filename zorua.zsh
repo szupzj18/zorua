@@ -18,7 +18,10 @@ fi
 # Run the core, then apply the shell changes it asked for.
 _zorua_run() {
   local f rc
+  local remember=0
+  [[ $- == *i* ]] && remember=${ZORUA_REMEMBER:-0}
   f=$(mktemp "${TMPDIR:-/tmp}/zorua.XXXXXX") || return 1
+  ZORUA_REMEMBER=$remember \
   ZORUA_SHELL=zsh ZORUA_EVAL_FILE=$f ZORUA_AUTO_ACTIVE=$ZORUA_AUTO_ACTIVE ZORUA_PRE_AUTO_HOME=$_ZORUA_PRE_AUTO_HOME \
     ZORUA_AUTO_CLAUDE=$ZORUA_AUTO_CLAUDE ZORUA_PRE_AUTO_CLAUDE=$_ZORUA_PRE_AUTO_CLAUDE \
     ZORUA_AUTO_GROK=$ZORUA_AUTO_GROK ZORUA_PRE_AUTO_GROK=$_ZORUA_PRE_AUTO_GROK \
@@ -74,7 +77,7 @@ if [[ -o interactive ]]; then
   fi
 fi
 # Initial state: honor an inherited CODEX_HOME and any binding for $PWD.
-_zorua_run apply "$PWD"
+_zorua_run apply "$PWD" --restore
 
 _zorua() {
   local -a names

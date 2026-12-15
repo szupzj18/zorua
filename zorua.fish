@@ -31,7 +31,9 @@ end
 
 function _zorua_run
     set -l f (mktemp)
-    env ZORUA_SHELL=fish ZORUA_EVAL_FILE=$f ZORUA_AUTO_ACTIVE=$ZORUA_AUTO_ACTIVE ZORUA_PRE_AUTO_HOME=$_ZORUA_PRE_AUTO_HOME \
+    set -l remember 0
+    status is-interactive; and set remember "$ZORUA_REMEMBER"
+    env ZORUA_REMEMBER=$remember ZORUA_SHELL=fish ZORUA_EVAL_FILE=$f ZORUA_AUTO_ACTIVE=$ZORUA_AUTO_ACTIVE ZORUA_PRE_AUTO_HOME=$_ZORUA_PRE_AUTO_HOME \
         ZORUA_AUTO_CLAUDE=$ZORUA_AUTO_CLAUDE ZORUA_PRE_AUTO_CLAUDE=$_ZORUA_PRE_AUTO_CLAUDE \
         ZORUA_AUTO_GROK=$ZORUA_AUTO_GROK ZORUA_PRE_AUTO_GROK=$_ZORUA_PRE_AUTO_GROK \
         ZORUA_AUTO_CLAUDE_PROVIDER=$ZORUA_AUTO_CLAUDE_PROVIDER ZORUA_PRE_AUTO_CLAUDE_PROVIDER=$_ZORUA_PRE_AUTO_CLAUDE_PROVIDER \
@@ -72,7 +74,7 @@ function _zorua_on_pwd --on-variable PWD
     end
 end
 
-_zorua_run apply $PWD
+_zorua_run apply $PWD --restore
 
 complete -c zorua -f
 complete -c zorua -n '__fish_use_subcommand' -a 'ls usage tui pick tag doctor setup use login off add rm bind unbind binds hook provider prompt version help'
