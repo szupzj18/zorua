@@ -16,7 +16,10 @@ fi
 
 _zorua_run() {
   local f rc
+  local remember=0
+  [[ $- == *i* ]] && remember=${ZORUA_REMEMBER:-0}
   f=$(mktemp "${TMPDIR:-/tmp}/zorua.XXXXXX") || return 1
+  ZORUA_REMEMBER=$remember \
   ZORUA_SHELL=bash ZORUA_EVAL_FILE=$f ZORUA_AUTO_ACTIVE=$ZORUA_AUTO_ACTIVE ZORUA_PRE_AUTO_HOME=$_ZORUA_PRE_AUTO_HOME \
     ZORUA_AUTO_CLAUDE=$ZORUA_AUTO_CLAUDE ZORUA_PRE_AUTO_CLAUDE=$_ZORUA_PRE_AUTO_CLAUDE \
     ZORUA_AUTO_GROK=$ZORUA_AUTO_GROK ZORUA_PRE_AUTO_GROK=$_ZORUA_PRE_AUTO_GROK \
@@ -72,7 +75,7 @@ case $- in
     fi
     ;;
 esac
-_zorua_run apply "$PWD"
+_zorua_run apply "$PWD" --restore
 
 _zorua_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} names

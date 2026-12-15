@@ -102,10 +102,30 @@ zorua alt -p "hello"                 # one-shot for a Claude Code account
 zorua gx -p "hello"                  # ...and for a Grok account
 ```
 
-`zorua use` only affects the current shell: open another terminal and `zorua use side`
+By default, `zorua use` only affects the current shell: open another terminal and `zorua use side`
 there, and both run at the same time on different accounts. Because the selection is just
 an environment variable, tmux or Herdr panes are independent as well; a 2×2 grid with four
 accounts signed in works naturally.
+
+### Remember selections in new terminals
+
+To start new interactive shells with your last manual picks, put
+`export ZORUA_REMEMBER=1` **before** the Zorua source line in `~/.zshrc` or
+`~/.bashrc`. For fish, run `set -Ux ZORUA_REMEMBER 1` once. Open a new terminal,
+run `zorua use work` or `zorua use relay:fast`, then open another terminal to
+continue with that account or provider and model. Already-open terminals stay independent.
+
+Each account and provider slot remembers its own last `use`, TUI selection or
+`model` change. Inherited selections take precedence; directory bindings apply
+on top without changing the saved picks. One-shot launches and non-interactive
+shells never update them. `zorua model -` clears model overrides, `zorua off providers`
+clears provider picks, and `zorua off` (or `zorua use -`) clears everything.
+
+Only registered names and model aliases are saved in `last-selection.json`
+(mode 0600 in the Zorua config directory). Startup skips missing accounts and
+providers, falls back to the provider default for a removed alias, and doesn't
+fetch keys for remembered providers. To disable, remove the export or run
+`set -eU ZORUA_REMEMBER` in fish.
 
 ## How accounts are kept apart
 

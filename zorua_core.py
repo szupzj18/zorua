@@ -38,6 +38,8 @@ CONFIG_DIR = os.environ.get("ZORUA_CONFIG_DIR") or os.environ.get("CX_CONFIG_DIR
 ACCOUNT_FILE = os.path.join(CONFIG_DIR, "accounts.tsv")
 CLAUDE_SETTINGS_TEMPLATE = os.path.join(CONFIG_DIR, "claude-settings.json")
 BINDING_FILE = os.path.join(CONFIG_DIR, "bindings.tsv")
+REMEMBER = os.environ.get("ZORUA_REMEMBER") == "1" and bool(os.environ.get("ZORUA_EVAL_FILE"))
+SELECTION_FILE = os.path.join(CONFIG_DIR, "last-selection.json")
 CLAUDE_FILE = os.path.join(CONFIG_DIR, "claude-accounts.tsv")
 GROK_FILE = os.path.join(CONFIG_DIR, "grok-accounts.tsv")
 PREFS_FILE = os.path.join(CONFIG_DIR, "prefs.json")       # display preferences only; never keys or tokens
@@ -360,9 +362,50 @@ class State:
         self.pre = {k: os.environ.get(AUTO_VARS[k][2], "") for k in VARS}
         self.model = {k: os.environ.get(v, "") for k, v in MODEL_VAR.items()}
 
-    def set_home(self, kind, home):
+    def remember(self, *kinds):
+        if not REMEMBER:
+            return
+        changes = {}
+        for kind in kinds:
+            home = self.home[kind]
+            name = next((name for name, path in registry(kind).items() if path == home), "") if home else ""
+            alias = self.model.get(kind)
+            changes[kind] = name + (":" + alias if name and alias else "")
+        try:
+            with open(SELECTION_FILE + ".lock", "a") as lock:
+                if os.name == "posix":
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                saved = load_prefs(SELECTION_FILE)
+                for kind, value in changes.items():
+                    if value:
+                        saved[kind] = value
+                    else:
+                        saved.pop(kind, None)
+                _write_pick_json(SELECTION_FILE, saved)
+        except OSError as exc:
+            err("zorua: could not remember selection: %s" % exc)
+
+    def restore(self):
+        saved = load_prefs(SELECTION_FILE)
+        for kind in KINDS:
+            selection = saved.get(kind)
+            if self.home[kind] or not isinstance(selection, str):
+                continue
+            name, _, alias = selection.partition(":")
+            home = registry(kind).get(name)
+            if not home:
+                continue
+            if is_provider(kind):
+                self.set_home(kind, name, resolve_key=False)
+                catalog = zp.models(zp.load(CONFIG_DIR)[name])
+                self.set_model(kind, alias if alias in catalog else "")
+            elif os.path.isdir(home):
+                self.set_home(kind, home)
+
+    def set_home(self, kind, home, resolve_key=True):
         if kind in PROVIDER_KEY_VAR:
-            if home:
+            if home and resolve_key:
                 prov = zp.resolve_key(home, zp.load(CONFIG_DIR)[home])
                 EMIT.export(PROVIDER_KEY_VAR[kind], zp.secret(prov))
             else:
@@ -425,10 +468,18 @@ def apply_binding(st, pwd):
         if bound and target:
             if st.auto[kind] != bound:
                 pre = st.home[kind] if not st.auto[kind] else st.pre[kind]
+                if REMEMBER and not st.auto[kind] and st.model.get(kind):
+                    pre += ":" + st.model[kind]
                 st.set_home(kind, target)
                 st.set_auto(kind, bound, pre)
         elif st.auto[kind]:
-            st.set_home(kind, st.pre[kind])
+            previous = st.pre[kind]
+            alias = ""
+            if is_provider(kind):
+                previous, _, alias = previous.partition(":")
+            st.set_home(kind, previous)
+            if alias:
+                st.set_model(kind, alias)
             st.set_auto(kind, "", "")
     st.prompt()
 
@@ -1069,9 +1120,9 @@ def account_email(home):
 # Commands
 # --------------------------------------------------------------------------
 
-def load_prefs():
+def load_prefs(path=PREFS_FILE):
     try:
-        with open(PREFS_FILE) as f:
+        with open(path) as f:
             d = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -1619,6 +1670,7 @@ def cmd_use(args, st):
         for k in KINDS:
             st.set_home(k, "")
         print("codex account: default (%s/.codex); claude and grok accounts and providers: cleared" % HOME)
+        st.remember(*KINDS)
         st.prompt()
         return 0
     kind = kind_of(name)
@@ -1638,6 +1690,7 @@ def cmd_use(args, st):
         st.set_home(kind, name)
         if msel:
             pick_model(st, kind, prov, msel)
+        st.remember(kind)
         print("this shell -> %s provider: %s (%s)%s; plain '%s' in this shell now uses it"
               % (agent, name, zp.endpoint(prov), ", model " + st.model[kind] if st.model[kind] else "", agent))
         st.prompt()
@@ -1654,6 +1707,7 @@ def cmd_use(args, st):
         st.set_home("claude", home)
         claude_override_warning(home)
     print("this shell -> %s account: %s" % (kind, name))
+    st.remember(kind)
     st.prompt()
     return 0
 
@@ -1684,6 +1738,7 @@ def cmd_model(args, st):
     if sel == "-":
         for k, _, _ in active:
             st.set_model(k, "")
+        st.remember(*(kind for kind, _, _ in active))
         st.prompt()
         print("model: back to the provider's default")
         return 0
@@ -1698,13 +1753,17 @@ def cmd_model(args, st):
     pick_model(st, k, prov, sel)
     st.prompt()
     print("%s provider %s -> model %s (%s)" % (PROVIDER_AGENT[k], name, st.model[k], zp.resolve_model(prov, sel)))
-    return set_default(name, provs, sel) if save else 0
+    result = set_default(name, provs, sel) if save else 0
+    if result == 0:
+        st.remember(k)
+    return result
 
 
 def cmd_off(st, args=()):
     if args and args[0] in ("provider", "providers") and len(args) == 1:
         for k in PROVIDER_AGENT:
             st.set_home(k, "")
+        st.remember(*PROVIDER_AGENT)
         st.prompt()
         print("cleared the providers; accounts (CODEX_HOME, CLAUDE_CONFIG_DIR, GROK_HOME) kept")
         return 0
@@ -1713,6 +1772,7 @@ def cmd_off(st, args=()):
         return 1
     for k in KINDS:
         st.set_home(k, "")
+    st.remember(*KINDS)
     st.prompt()
     print("cleared CODEX_HOME, CLAUDE_CONFIG_DIR, GROK_HOME and the providers; back to defaults")
     return 0
@@ -2771,6 +2831,7 @@ HELP = """  zorua                         list accounts, emails, plan and subscr
   zorua doctor [name ...] [--json]  read-only login, permissions, proxy, hooks and provider checks
   zorua tui [--full]            full-screen list of accounts and providers with usage; Enter switches
                                 this shell to the highlighted one, o = off, r = refresh, q = quit
+  ZORUA_REMEMBER=1              opt in to restoring manual picks in new interactive shells
   zorua use <name>              switch this shell to <name> (sets CODEX_HOME, CLAUDE_CONFIG_DIR or
                                 GROK_HOME)
   zorua use -                   switch this shell back to default
@@ -2956,6 +3017,8 @@ def main(argv):
     elif sub == "prompt":
         print(st.prompt_info()[2])
     elif sub == "apply":
+        if REMEMBER and rest[1:] == ["--restore"]:
+            st.restore()
         apply_binding(st, rest[0] if rest else cwd())
     elif sub == "names":
         print("\n".join(all_names()))
