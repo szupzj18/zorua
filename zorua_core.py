@@ -189,16 +189,59 @@ REGISTRY_FILES = {"codex": ACCOUNT_FILE, "claude": CLAUDE_FILE, "grok": GROK_FIL
 
 # Antigravity CLI (agy) keeps one sign-in per OS user (the system keychain plus
 # ~/.gemini/antigravity-cli) and has no home variable, so it is not an account kind:
-# ls / usage show whether it is signed in, and zorua never switches it.
+# ls shows whether it is signed in, usage also its quota, and zorua never switches it.
 AGY_DIR = os.path.join(HOME, ".gemini", "antigravity-cli")
 
 
 def agy_state():
     """-> None when agy was never set up here, else "ok" (signed in) or "none".
-    Only checks that the sign-in file exists; it is never opened."""
+    Only checks that the sign-in file exists; ls never opens it."""
     if not os.path.isdir(AGY_DIR):
         return None
     return "ok" if os.path.exists(os.path.join(AGY_DIR, "antigravity-oauth-token")) else "none"
+
+
+def agy_live_usage():
+    """zorua usage: the current agy sign-in's plan and quota (zorua_agy_usage.py). Reads agy's
+    Keychain item or sign-in file and asks Google; a refreshed token is used once and never saved."""
+    def failed(hint):
+        return {"source": None, "email": None, "plan": None, "five_hour": None, "weekly": None, "groups": [],
+                "credits": None, "error": "unavailable", "message": "quota unavailable", "hint": hint}
+    try:
+        import zorua_agy_usage as zau
+    except ImportError:
+        return failed("zorua_agy_usage.py is missing; reinstall zorua")
+    zau.CLIENT = "zorua/" + VERSION
+    try:
+        return zau.live_usage()
+    except Exception:                       # a bug here must not take the other rows down
+        return failed(None)
+
+
+def agy_error_text(au):
+    """One line for an agy quota failure, e.g. "agy sign-in was rejected (sign in again with agy)"."""
+    if not au or not au["error"]:
+        return None
+    h = (au["hint"] or "").rstrip(".")
+    return "%s (%s)" % (au["message"], h[:1].lower() + h[1:]) if h else au["message"]
+
+
+def agy_json(state, signed, au, hide):
+    """usage --json's "agy" object; None when agy was never set up. ls-style data when offline."""
+    if state is None:
+        return None
+    out = {"state": "ok" if signed else "none", "dir": AGY_DIR, "email": None, "plan": None,
+           "source": None, "usage": None}
+    if au is not None:
+        out.update(email=hide(au["email"]) or None, plan=au["plan"], source=au["source"])
+        if signed:
+            out["usage"] = {"windows": [{"window_seconds": w["window_seconds"], "used_percent": w["used_percent"],
+                                         "remaining_percent": w["remaining_percent"],
+                                         "reset_after_seconds": w["reset_after_seconds"], "group": w["group"]}
+                                        for w in (au["five_hour"], au["weekly"]) if w],
+                            "groups": au["groups"], "credits": au["credits"],
+                            "error": au["error"], "message": au["message"], "hint": au["hint"]}
+    return out
 
 
 def registry(kind):
@@ -498,7 +541,7 @@ def remaining_of(used):
     return max(0, min(100, 100 - used))
 
 
-def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda s: s):
+def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda s: s, agy=None):
     """Machine-readable ls / usage for other front ends. Never includes tokens or provider keys;
     `hide` masks the emails."""
     accounts = []
@@ -526,9 +569,11 @@ def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda 
     providers = [{"name": n, "agent": zp.agent(p), "endpoint": zp.endpoint(p), "models": zp.models(p)}
                  for n, p in zp.load(CONFIG_DIR).items()]
     bindings = [{"name": n, "dir": d, "kind": kind_of(n)} for n, d in read_tsv(BINDING_FILE)]
-    print(json.dumps({"version": VERSION, "generated_at": int(time.time()),
-                      "accounts": accounts, "providers": providers, "bindings": bindings},
-                     ensure_ascii=False, indent=2))
+    out = {"version": VERSION, "generated_at": int(time.time()),
+           "accounts": accounts, "providers": providers, "bindings": bindings}
+    if agy is not None:                         # only where agy is set up
+        out["agy"] = agy
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 def read_codex_info(home):
@@ -842,11 +887,17 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
     def paint(code, s):
         return "\033[%sm%s\033[0m" % (code, s) if color and code else s
 
-    info, live, claude_age, claude_expired = collect_usage(all_acc, online)
-    hide = email_masker([i["email"] for i in info.values()], full)
+    agy = agy_state()
+    with ThreadPoolExecutor(1) as pool:             # agy's quota is read while the accounts are
+        agy_job = pool.submit(agy_live_usage) if agy and online else None
+        info, live, claude_age, claude_expired = collect_usage(all_acc, online)
+        au = agy_job.result() if agy_job else None
+    hide = email_masker([i["email"] for i in info.values()] + [(au or {}).get("email")], full)
+    # Signed out: no sign-in file and (usage) nothing readable in the Keychain either.
+    agy_signed = bool(au and au["source"]) or agy == "ok"
 
     if as_json:
-        emit_json(all_acc, info, live, claude_age, claude_expired, hide)
+        emit_json(all_acc, info, live, claude_age, claude_expired, hide, agy=agy_json(agy, agy_signed, au, hide))
         return
 
     def pct_code(p):
@@ -924,7 +975,6 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
 
     groups = [(k, [(n, h) for n, h in accts if kind[n] == k]) for k in ("codex", "claude", "grok")]
     groups = [(k, g) for k, g in groups if g]
-    agy = agy_state()
     titled = len(groups) + bool(agy) > 1          # headings only when more than one agent is present
 
     def heading(k):
@@ -993,24 +1043,44 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
                 rows.append(row + ([(exp, ecode)] if has_exp else []))
             table(rows, head(*(["  NAME", "ACCOUNT", "PLAN"] + (["EXPIRES"] if has_exp else []))))
 
-    # agy: one row for its single global sign-in; no plan or usage can be read, so both are "–".
+    # agy: one row for its single global sign-in. ls only shows whether it is signed in; usage
+    # also reads its plan and quota (as agy-auth: the lowest 5h / weekly share over all groups).
     if agy:
         if groups:
             print()
         heading("agy")
-        agy_who = "(current sign-in)" if agy == "ok" else "(not signed in)"
+        agy_who = (hide(au["email"]) if au and au["email"] else "(current sign-in)") if agy_signed else "(not signed in)"
+        agy_plan = (au or {}).get("plan")
+        agy_plan_cell = (agy_plan or "–", "36" if agy_plan else "2")
+        agy_err = agy_error_text(au) if agy_signed else None
+        agy_ws = [w for w in (au["five_hour"], au["weekly"]) if w] if au and agy_signed and not agy_err else []
         if verbose:
             sep = paint("2", " " + "─" * 58)
             print(sep)
-            print("   %s  %s  %s" % (paint("1", "%-10s" % "agy"), agy_who, paint("2", "–")))
+            print("   %s  %s  %s" % (paint("1", "%-10s" % "agy"), agy_who, paint(*agy_plan_cell[::-1])))
             print("   " + paint("2", short(AGY_DIR)))
-            if online:
-                print("   " + paint("2", "usage not available (agy has no readable usage interface)"))
+            if agy_err:
+                print("   " + paint("31", agy_err))
+            for w in agy_ws:
+                rs = w["reset_after_seconds"]
+                print("   %-3s %s %3d%%%s   %s" % (label(w["window_seconds"]).lower(), bar(w["used_percent"], 20), shown(w["used_percent"]),
+                                                   " left" if remaining else "", paint("2", "resets in " + left(rs)) if rs is not None else ""))
+            for g in (au["groups"] if agy_ws else []):
+                parts = ["%s %d%%%s" % (label(w["window_seconds"]).lower(), shown(w["used_percent"]), " left" if remaining else "")
+                         for w in (g["five_hour"], g["weekly"]) if w]
+                print("   " + paint("2", "%s: %s" % (g["name"] or "(unnamed group)", "  ".join(parts))))
             print(sep)
         elif online:
-            row = [("  agy", None), ("–", "2")]
-            table([row + ([("–", "2")] * 3 if agy == "ok" else [(agy_who, "31")])],
-                  head(*(["  NAME", "PLAN", "5H LEFT", "7D LEFT", "RESET"] if remaining else ["  NAME", "PLAN", "5H", "7D", "RESET"])))
+            row = [("  agy", None), agy_plan_cell]
+            if not agy_signed or agy_err:
+                row.append((agy_err or agy_who, "31"))
+            else:
+                w5, w7 = au["five_hour"], au["weekly"]
+                for w in (w5, w7):
+                    row.append(("%s %3d%%" % (plain_bar(w["used_percent"], 6), shown(w["used_percent"])), pct_code(w["used_percent"])) if w else ("–", "2"))
+                rw = w7 if w7 and w7["reset_after_seconds"] is not None else w5
+                row.append((left(rw["reset_after_seconds"]), None) if rw and rw["reset_after_seconds"] is not None else ("–", "2"))
+            table([row], head(*(["  NAME", "PLAN", "5H LEFT", "7D LEFT", "RESET"] if remaining else ["  NAME", "PLAN", "5H", "7D", "RESET"])))
         else:
             table([[("  agy", None), (agy_who, None), ("–", "2")]], head("  NAME", "ACCOUNT", "PLAN"))
 
@@ -2822,8 +2892,9 @@ HELP = """  zorua                         list accounts, emails, plan and subscr
   zorua usage mode [used|remaining]  save the default for zorua usage; no argument prints it
                                 add --expiry (or ZORUA_EXPIRY=1) to show Codex subscription end dates;
                                 hidden by default because they come from a cached token and can be stale
-  agy (Antigravity CLI)         has one global sign-in (no home variable): zorua ls / usage show
-                                whether it is signed in, with PLAN and usage as –; zorua only shows
+  agy (Antigravity CLI)         has one global sign-in (no home variable): zorua ls shows whether
+                                it is signed in; zorua usage adds its plan and 5h / weekly quota
+                                (read-only: a refreshed token is never saved); zorua only shows
                                 it and never switches it (no add / use / login / bind / rm)
   zorua tag <name> [+tag ...] [-tag ...]  view/edit account or provider labels
   zorua pick --kind codex|claude [--needs tags] [--avoid tags] [--model ID-or-prefix] [--json]

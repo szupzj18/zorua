@@ -627,7 +627,7 @@ class Loading(Base):
 
 
 class PinnedOldRelease(Base):
-    """install.sh from main with ZORUA_REF set to a release that has no zorua_tui.py."""
+    """install.sh from main with ZORUA_REF set to a release that has no zorua_tui.py / zorua_agy_usage.py."""
 
     def install(self, missing):
         dl, bin_dir = self.root / "dl", self.root / "bin"
@@ -659,6 +659,13 @@ cp "$FAKE_SRC/$f" "$out"
         self.assertTrue((self.root / "inst" / "zorua_core.py").exists())
         self.assertFalse((self.root / "inst" / "zorua_tui.py").exists())
         self.assertFalse((self.root / "inst" / "zorua_tui.py.part").exists())
+
+    def test_missing_agy_usage_is_skipped(self):
+        r = self.install("zorua_tui.py zorua_agy_usage.py")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("skipped zorua_agy_usage.py", r.stdout)
+        self.assertTrue((self.root / "inst" / "zorua_core.py").exists())
+        self.assertFalse((self.root / "inst" / "zorua_agy_usage.py").exists())
 
     def test_missing_required_file_still_fails(self):
         r = self.install("zorua_providers.py")

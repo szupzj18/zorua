@@ -146,7 +146,7 @@ ok "grok accounts"
 
 mkdir -p $HOME/.gemini/antigravity-cli; and touch $HOME/.gemini/antigravity-cli/antigravity-oauth-token
 contains_str (zorua ls | string collect) "agy   (current sign-in)  –" "agy row shows the current sign-in"
-contains_str (zorua usage | string collect) "agy   –     –   –   –" "agy usage is all –"
+contains_str (zorua usage | string collect) "agy   –     no usable agy sign-in (sign in again with agy)" "an unreadable agy sign-in is reported, not sent"
 ok "agy sign-in"
 
 # ---- providers ----------------------------------------------------------------

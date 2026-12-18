@@ -247,7 +247,7 @@ ok "grok accounts: add, ls, use, one-shot, bind, rm"
 
 mkdir -p "$HOME/.gemini/antigravity-cli"; : > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
 contains "$(zorua ls)" "agy   (current sign-in)  –" "agy row shows the current sign-in"
-contains "$(zorua usage)" "agy   –     –   –   –" "agy usage is all –"
+contains "$(zorua usage)" "agy   –     no usable agy sign-in (sign in again with agy)" "an unreadable agy sign-in is reported, not sent"
 ok "agy sign-in is listed without being switched"
 
 
