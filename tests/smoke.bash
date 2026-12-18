@@ -246,6 +246,8 @@ zorua rm gx --purge >/dev/null
 ok "grok accounts: add, ls, use, one-shot, bind, rm"
 
 export ZORUA_TEST_KEYCHAIN="$TMP/agy-keychain.json"
+# usage reads every saved agy account from Google: a dead proxy keeps this run offline
+export HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1; unset NO_PROXY no_proxy
 agytok="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
 mkdir -p "$HOME/.gemini/antigravity-cli"; : > "$agytok"
 contains "$(zorua ls)" "agy   (not signed in)" "agy row shows no sign-in"
@@ -257,7 +259,7 @@ zorua add --agy erin >/dev/null || die "add --agy erin"
 contains "$(zorua use dana)" "agy (all shells) -> account: dana" "use switches agy"
 contains "$(cat "$agytok")" "dana@example.com" "use writes the token file"
 contains "$(cat "$ZORUA_TEST_KEYCHAIN")" "go-keyring-base64:" "use writes the Keychain item"
-contains "$(zorua usage)" "● dana  –     –   –   –" "agy usage is all –"
+contains "$(zorua usage)" "● dana  –     network error (check the network or proxy)" "agy usage reads each saved account"
 contains "$(zorua rm erin)" "removed agy account: erin" "rm deletes a saved agy account"
 not_contains "$(zorua ls)" "erin" "erin is gone from ls"
 unset ZORUA_TEST_KEYCHAIN
@@ -341,7 +343,7 @@ zorua rm u2 --purge >/dev/null
 
 # portable + self-healing relay command, legacy format, remove --all
 INST="$HOME/.zoruainst"; mkdir -p "$INST"
-cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_statusline.py" "$INST/"
+cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_agy_usage.py" "$ROOT/zorua_statusline.py" "$INST/"
 zorua add --claude u3 >/dev/null
 U3="$HOME/.claude-u3"
 printf '{"statusLine":{"type":"command","command":"cat >/dev/null; echo orig-line"}}' > "$U3/settings.json"
@@ -365,7 +367,7 @@ rm -rf "$INST"
 
 # uninstall.sh: note without --purge, restore with --purge
 INST="$HOME/.zorua"; mkdir -p "$INST"
-cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_statusline.py" "$INST/"
+cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_agy_usage.py" "$ROOT/zorua_statusline.py" "$INST/"
 zorua add --claude u4 >/dev/null
 U4="$HOME/.claude-u4"
 printf '{"statusLine":{"type":"command","command":"echo keep-me"}}' > "$U4/settings.json"

@@ -145,6 +145,8 @@ set -gx PATH $gpath
 ok "grok accounts"
 
 set -gx ZORUA_TEST_KEYCHAIN $tmp/agy-keychain.json
+# usage reads every saved agy account from Google: a dead proxy keeps this run offline
+set -gx HTTPS_PROXY http://127.0.0.1:1; set -gx https_proxy http://127.0.0.1:1; set -e NO_PROXY; set -e no_proxy
 set -l agytok $HOME/.gemini/antigravity-cli/antigravity-oauth-token
 mkdir -p $HOME/.gemini/antigravity-cli; and touch $agytok
 contains_str (zorua ls | string collect) "agy   (not signed in)" "agy row shows no sign-in"
@@ -156,7 +158,7 @@ zorua add --agy erin >/dev/null; or die "add --agy erin"
 contains_str (zorua use dana | string collect) "agy (all shells) -> account: dana" "use switches agy"
 contains_str (cat $agytok | string collect) "dana@example.com" "use writes the token file"
 contains_str (cat $ZORUA_TEST_KEYCHAIN | string collect) "go-keyring-base64:" "use writes the Keychain item"
-contains_str (zorua usage | string collect) "● dana  –     –   –   –" "agy usage is all –"
+contains_str (zorua usage | string collect) "● dana  –     network error (check the network or proxy)" "agy usage reads each saved account"
 contains_str (zorua rm erin | string collect) "removed agy account: erin" "rm deletes a saved agy account"
 string match -q -- "*erin*" (zorua ls | string collect); and die "erin is gone from ls"
 set -e ZORUA_TEST_KEYCHAIN

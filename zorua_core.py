@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -234,6 +235,79 @@ def agy_live_usage():
         return failed(None)
 
 
+# Saved agy accounts are read the way agy-auth reads several (internal/cli/usage.go: usageWorkers = 4,
+# usageFetchTimeout = 30 s): at most 4 at a time and all within one 30 s budget. Each request's own
+# timeout is what is left of it (15 s at most); an account still waiting when it runs out shows
+# "quota request timed out", and the reader threads are daemons, so a slow one cannot hold zorua.
+AGY_USAGE_WORKERS = 4
+AGY_USAGE_DEADLINE = 30.0
+
+
+def agy_usage_failed(code, msg, hint=None):
+    return {"plan": None, "five_hour": None, "weekly": None, "groups": [], "credits": None,
+            "error": code, "message": msg, "hint": hint}
+
+
+def agy_saved_usage(ids, live=False):
+    """zorua usage with saved agy accounts: {account id: agy_usage of its saved copy}, plus
+    {None: the current sign-in's} when `live` (a sign-in that is not saved). Read-only, as agy-auth's
+    usage: a token that has to be refreshed is refreshed in memory for this read and dropped
+    (internal/usage/usage.go accessToken / refresh; only `agy-auth add` writes a credential back), so
+    the saved copies, the Keychain item and agy's sign-in file are never written."""
+    keys = list(ids) + ([None] if live else [])
+    try:
+        import zorua_agy_usage as zau
+    except ImportError:
+        return {k: agy_usage_failed("unavailable", "quota unavailable", "zorua_agy_usage.py is missing; reinstall zorua")
+                for k in keys}
+    zau.CLIENT = "zorua/" + VERSION
+    end = time.monotonic() + AGY_USAGE_DEADLINE
+    todo, done, lock = list(keys), {}, threading.Lock()
+
+    def one(key, timeout):
+        if key is None:
+            return zau.live_usage(timeout)
+        try:
+            cred = za.load_snapshot(key)
+        except (za.AgyError, OSError) as e:      # no usable saved copy: agy-auth's missing_auth
+            return agy_usage_failed("missing_auth", str(e), "Sign in to it with agy, then save it again with zorua add --agy <name>.")
+        return zau.agy_usage(cred, timeout)
+
+    def work():
+        while True:
+            with lock:
+                if not todo:
+                    return
+                key = todo.pop(0)
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                out = one(key, min(zau.DEFAULT_TIMEOUT, remaining))
+            except Exception:                    # a bug here must not take the other rows down
+                out = agy_usage_failed("unavailable", "quota unavailable")
+            out.pop("refreshed_credential", None)    # never saved (see above)
+            done[key] = out
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(min(AGY_USAGE_WORKERS, len(keys)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    late = agy_usage_failed("timeout", zau.message("timeout"), zau.hint("timeout"))
+    return {k: done.get(k) or dict(late) for k in keys}
+
+
+def agy_usage_json(au):
+    """usage --json's usage object for one agy sign-in."""
+    return {"windows": [{"window_seconds": w["window_seconds"], "used_percent": w["used_percent"],
+                         "remaining_percent": w["remaining_percent"],
+                         "reset_after_seconds": w["reset_after_seconds"], "group": w["group"]}
+                        for w in (au["five_hour"], au["weekly"]) if w],
+            "groups": au["groups"], "credits": au["credits"],
+            "error": au["error"], "message": au["message"], "hint": au["hint"]}
+
+
 def agy_error_text(au):
     """One line for an agy quota failure, e.g. "agy sign-in was rejected (sign in again with agy)"."""
     if not au or not au["error"]:
@@ -251,12 +325,7 @@ def agy_json(state, signed, au, hide):
     if au is not None:
         out.update(email=hide(au["email"]) or None, plan=au["plan"], source=au["source"])
         if signed:
-            out["usage"] = {"windows": [{"window_seconds": w["window_seconds"], "used_percent": w["used_percent"],
-                                         "remaining_percent": w["remaining_percent"],
-                                         "reset_after_seconds": w["reset_after_seconds"], "group": w["group"]}
-                                        for w in (au["five_hour"], au["weekly"]) if w],
-                            "groups": au["groups"], "credits": au["credits"],
-                            "error": au["error"], "message": au["message"], "hint": au["hint"]}
+            out["usage"] = agy_usage_json(au)
     return out
 
 
@@ -561,7 +630,8 @@ def remaining_of(used):
     return max(0, min(100, 100 - used))
 
 
-def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda s: s, agy=None, agy_live=None):
+def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda s: s, agy=None, agy_live=None,
+              agy_usage=None):
     """Machine-readable ls / usage for other front ends. Never includes tokens or provider keys;
     `hide` masks the emails."""
     accounts = []
@@ -586,13 +656,17 @@ def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda 
                                          "reset_after_seconds": w.get("reset_after_seconds")})
         accounts.append({"name": n, "agent": k, "home": h, "state": i["state"],
                          "email": hide(i["email"]), "plan": i["plan"], "until": i["until"], "usage": u})
-    # agy accounts: "current" = agy's global sign-in (one for all shells); usage is not read yet.
+    # agy accounts: "current" = agy's global sign-in (one for all shells). usage (online only) adds
+    # each saved copy's plan, lowest 5h / weekly windows, groups and error (agy_saved_usage).
+    agy_usage = agy_usage or {}
     for a, current in (agy or {}).get("rows", []):
+        au = agy_usage.get(a["id"])
+        u = {"windows": [], "error": None, "age_seconds": None, "expired": None, "relay": None, "shadowed_by": None}
+        if au is not None:
+            u.update(agy_usage_json(au))
         accounts.append({"name": a.get("name") or a["id"], "agent": "agy", "home": None, "state": "ok",
-                         "email": hide(a.get("email") or None), "plan": None, "until": None,
-                         "id": a["id"], "project_id": a.get("project_id") or None, "current": current,
-                         "usage": {"windows": [], "error": None, "age_seconds": None, "expired": None,
-                                   "relay": None, "shadowed_by": None}})
+                         "email": hide(a.get("email") or None), "plan": (au or {}).get("plan"), "until": None,
+                         "id": a["id"], "project_id": a.get("project_id") or None, "current": current, "usage": u})
     providers = [{"name": n, "agent": zp.agent(p), "endpoint": zp.endpoint(p), "models": zp.models(p)}
                  for n, p in zp.load(CONFIG_DIR).items()]
     bindings = [{"name": n, "dir": d, "kind": kind_of(n)} for n, d in read_tsv(BINDING_FILE)]
@@ -602,8 +676,11 @@ def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda 
         # live: "saved" (a saved account is signed in), "unsaved" (signed in, not saved), "none";
         # agy_live adds state / dir / email / plan / source / usage of the current sign-in (agy_json)
         un = agy["unsaved"]
-        doc["agy"] = dict({"live": agy["live"], "error": agy["error"],
-                           "unsaved": {"id": un["id"], "email": hide(un["email"] or None)} if un else None},
+        if un:
+            un_out = {"id": un["id"], "email": hide(un["email"] or None)}
+            if None in agy_usage:                       # usage read the unsaved sign-in too
+                un_out.update(plan=agy_usage[None]["plan"], usage=agy_usage_json(agy_usage[None]))
+        doc["agy"] = dict({"live": agy["live"], "error": agy["error"], "unsaved": un_out if un else None},
                           **(agy_live or {}))
     print(json.dumps(doc, ensure_ascii=False, indent=2))
 
@@ -923,15 +1000,19 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
     agy_signed = bool(agy) and agy["live"] != "none"
     # No saved agy accounts: usage reads the current sign-in's quota for one "agy" row.
     agy_solo = bool(agy) and not agy["rows"] and not agy["error"]
+    # Saved agy accounts: usage reads each saved copy's quota (and an unsaved sign-in's), read-only.
+    agy_multi = bool(agy) and bool(agy["rows"]) and online
     with ThreadPoolExecutor(1) as pool:             # agy's quota is read while the accounts are
         agy_job = pool.submit(agy_live_usage) if agy_solo and agy_signed and online else None
+        saved_job = pool.submit(agy_saved_usage, [a["id"] for a, _ in agy["rows"]], bool(agy["unsaved"])) if agy_multi else None
         info, live, claude_age, claude_expired = collect_usage(all_acc, online)
         au = agy_job.result() if agy_job else None
+        asu = saved_job.result() if saved_job else {}
     agy_emails = [a.get("email") for a, _ in agy["rows"]] + [(agy["unsaved"] or {}).get("email")] if agy else []
     hide = email_masker([i["email"] for i in info.values()] + agy_emails + [(au or {}).get("email")], full)
 
     if as_json:
-        emit_json(all_acc, info, live, claude_age, claude_expired, hide, agy, agy_json(agy, agy_signed, au, hide))
+        emit_json(all_acc, info, live, claude_age, claude_expired, hide, agy, agy_json(agy, agy_signed, au, hide), asu)
         return
 
     def pct_code(p):
@@ -1078,8 +1159,8 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
             table(rows, head(*(["  NAME", "ACCOUNT", "PLAN"] + (["EXPIRES"] if has_exp else []))))
 
     # agy: its saved accounts; ● marks the one agy is signed in to (global, not per shell).
-    # Saved accounts show no plan or usage. With none saved, usage shows the current sign-in's
-    # plan and quota in one "agy" row (as agy-auth: the lowest 5h / weekly share over all groups).
+    # usage shows each saved copy's plan and quota (as agy-auth: the lowest 5h / weekly share over
+    # all groups). With none saved, it shows the current sign-in's in one "agy" row.
     if agy:
         if groups:
             print()
@@ -1087,36 +1168,59 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
         arows = [(("● " if c else "  ") + (a.get("name") or a["id"]), agy_who(a, hide), c) for a, c in agy["rows"]]
         if agy["unsaved"]:
             arows.append(("● (unsaved)", agy_who(agy["unsaved"], hide), True))
+        aaccts = [a for a, _ in agy["rows"]] + ([agy["unsaved"]] if agy["unsaved"] else [])
+        akeys = [a["id"] for a, _ in agy["rows"]] + ([None] if agy["unsaved"] else [])
         msg = agy["error"] or (None if arows else "(not signed in)")
         solo = agy_solo and online
         if solo:
             solo_who = (hide(au["email"]) if au and au["email"] else "(current sign-in)") if agy_signed else "(not signed in)"
-            agy_plan = (au or {}).get("plan")
-            agy_plan_cell = (agy_plan or "–", "36" if agy_plan else "2")
-            agy_err = agy_error_text(au) if agy_signed else None
-            agy_ws = [w for w in (au["five_hour"], au["weekly"]) if w] if au and agy_signed and not agy_err else []
+
+        def agy_plan_cell(u):
+            p = (u or {}).get("plan")
+            return p or "–", "36" if p else "2"
+
+        def agy_cells(u):                   # 5H 7D RESET, or one error cell in their place
+            e = agy_error_text(u)
+            if e:
+                return [(e, "31")]
+            w5, w7 = u["five_hour"], u["weekly"]
+            row = [("%s %3d%%" % (plain_bar(w["used_percent"], 6), shown(w["used_percent"])), pct_code(w["used_percent"])) if w else ("–", "2")
+                   for w in (w5, w7)]
+            rw = w7 if w7 and w7["reset_after_seconds"] is not None else w5
+            return row + [(left(rw["reset_after_seconds"]), None) if rw and rw["reset_after_seconds"] is not None else ("–", "2")]
+
+        def agy_details(u):                 # -v: the error, or each window and every group's share
+            e = agy_error_text(u)
+            if e:
+                print("   " + paint("31", e))
+                return
+            for w in (u["five_hour"], u["weekly"]):
+                if not w:
+                    continue
+                rs = w["reset_after_seconds"]
+                print("   %-3s %s %3d%%%s   %s" % (label(w["window_seconds"]).lower(), bar(w["used_percent"], 20), shown(w["used_percent"]),
+                                                   " left" if remaining else "", paint("2", "resets in " + left(rs)) if rs is not None else ""))
+            for g in u["groups"]:
+                parts = ["%s %d%%%s" % (label(w["window_seconds"]).lower(), shown(w["used_percent"]), " left" if remaining else "")
+                         for w in (g["five_hour"], g["weekly"]) if w]
+                print("   " + paint("2", "%s: %s" % (g["name"] or "(unnamed group)", "  ".join(parts))))
+
         if verbose:
             sep = paint("2", " " + "─" * 58)
             if solo:
                 print(sep)
-                print("   %s  %s  %s" % (paint("1", "%-10s" % "agy"), solo_who, paint(*agy_plan_cell[::-1])))
+                print("   %s  %s  %s" % (paint("1", "%-10s" % "agy"), solo_who, paint(*agy_plan_cell(au)[::-1])))
                 print("   " + paint("2", short(AGY_DIR)))
-                if agy_err:
-                    print("   " + paint("31", agy_err))
-                for w in agy_ws:
-                    rs = w["reset_after_seconds"]
-                    print("   %-3s %s %3d%%%s   %s" % (label(w["window_seconds"]).lower(), bar(w["used_percent"], 20), shown(w["used_percent"]),
-                                                       " left" if remaining else "", paint("2", "resets in " + left(rs)) if rs is not None else ""))
-                for g in (au["groups"] if agy_ws else []):
-                    parts = ["%s %d%%%s" % (label(w["window_seconds"]).lower(), shown(w["used_percent"]), " left" if remaining else "")
-                             for w in (g["five_hour"], g["weekly"]) if w]
-                    print("   " + paint("2", "%s: %s" % (g["name"] or "(unnamed group)", "  ".join(parts))))
-            for (label_, who_, c), a in ([] if solo else zip(arows, [a for a, _ in agy["rows"]] + [agy["unsaved"]])):
+                if au and agy_signed:
+                    agy_details(au)
+            for (label_, who_, c), a, key in ([] if solo else zip(arows, aaccts, akeys)):
+                u = asu.get(key)
                 print(sep)
-                print(" %s %s  %s  %s" % (paint("36", "●") if c else " ", paint("1", "%-10s" % label_[2:]), who_, paint("2", "–")))
+                print(" %s %s  %s  %s" % (paint("36", "●") if c else " ", paint("1", "%-10s" % label_[2:]), who_,
+                                          paint(*agy_plan_cell(u)[::-1])))
                 print("   " + paint("2", a["id"]))
-                if online:
-                    print("   " + paint("2", "usage not available"))
+                if u:
+                    agy_details(u)
             if msg and not solo:
                 print(sep)
                 print("   %s  %s" % (paint("1", "%-10s" % "agy"), paint("31", msg) if agy["error"] else msg))
@@ -1124,18 +1228,10 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
             print(sep)
         elif online:
             if solo:
-                row = [("  agy", None), agy_plan_cell]
-                if not agy_signed or agy_err:
-                    row.append((agy_err or solo_who, "31"))
-                else:
-                    w5, w7 = au["five_hour"], au["weekly"]
-                    for w in (w5, w7):
-                        row.append(("%s %3d%%" % (plain_bar(w["used_percent"], 6), shown(w["used_percent"])), pct_code(w["used_percent"])) if w else ("–", "2"))
-                    rw = w7 if w7 and w7["reset_after_seconds"] is not None else w5
-                    row.append((left(rw["reset_after_seconds"]), None) if rw and rw["reset_after_seconds"] is not None else ("–", "2"))
-                rows = [row]
+                rows = [[("  agy", None), agy_plan_cell(au)] + (agy_cells(au) if agy_signed else [(solo_who, "31")])]
             else:
-                rows = [[(label_, None), ("–", "2")] + [("–", "2")] * 3 for label_, _, _ in arows]
+                rows = [[(label_, None), agy_plan_cell(asu.get(key))] + (agy_cells(asu[key]) if key in asu else [("–", "2")] * 3)
+                        for (label_, _, _), key in zip(arows, akeys)]
                 if msg:
                     rows.append([("  agy", None), (msg, "31") if agy["error"] else ("–", "2")] + [("–", "2")] * 3)
             table(rows, head(*(["  NAME", "PLAN", "5H LEFT", "7D LEFT", "RESET"] if remaining else ["  NAME", "PLAN", "5H", "7D", "RESET"])))
@@ -3062,8 +3158,8 @@ HELP = """  zorua                         list accounts, emails, plan and subscr
   zorua rm <agy-account>        delete the saved copy (agy's live sign-in is kept)
   zorua import agy-auth [--from DIR] [--dry-run]
                                 copy accounts saved by agy-auth (its store is only read)
-                                zorua usage reads agy's plan and 5h / weekly quota (read-only:
-                                a refreshed token is used once and never saved)
+                                zorua usage reads each saved account's plan and 5h / weekly quota
+                                (read-only: a refreshed token is used once and never saved)
   zorua tag <name> [+tag ...] [-tag ...]  view/edit account or provider labels
   zorua pick --kind codex|claude [--needs tags] [--avoid tags] [--model ID-or-prefix] [--json]
                                 recommend by remaining 7d then 5h quota; shared emails use one pool

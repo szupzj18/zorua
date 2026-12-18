@@ -155,6 +155,8 @@ class Base(unittest.TestCase):
             self.requests.append(req)
             for suffix, body in self.replies.items():
                 if req.full_url.endswith(suffix):
+                    if callable(body):              # a reply that depends on the request (its token)
+                        body = body(req)
                     if isinstance(body, Exception):
                         raise body
                     return Resp(json.dumps(body).encode())
@@ -325,18 +327,6 @@ class Commands(Base):
         self.assertIn(' Codex\n', out)
         self.assertIn(' Antigravity\n', out)
 
-    def test_usage_has_no_numbers_for_agy(self):
-        self.sign_in(cred('1', 'dana@example.com'))
-        self.ok('add', '--agy', 'dana')
-        for args, header in ((('usage',), '5H  7D'), (('usage', '--remaining'), '5H LEFT  7D LEFT')):
-            out = self.ok(*args)
-            self.assertIn(header, out)
-            self.assertIn(['●', 'dana', '–', '–', '–', '–'], [l.split() for l in out.splitlines()])
-            self.assertNotIn('%', out)
-        out = self.ok('usage', '-v')
-        self.assertIn('usage not available', out)
-        self.assertEqual(self.requests, [], 'agy usage must not call out')
-
     def test_signed_out_and_unreadable(self):
         self.agy_dir.mkdir(parents=True)
         self.assertEqual(self.rows(self.ok('ls')), [['agy', '(not', 'signed', 'in)', '–']])
@@ -487,6 +477,153 @@ class Commands(Base):
             self.assertNotIn('agy', json.loads(self.ok('ls', '--json')))
         self.assertFalse(self.store.exists())
 
+
+
+SUMMARY_FREE = {'groups': [
+    {'displayName': 'Gemini', 'buckets': [
+        {'bucketId': 'g5', 'window': '5h', 'remainingFraction': 0.2, 'resetTime': iso(3600)},
+        {'bucketId': 'gw', 'window': 'weekly', 'remainingFraction': 0.9, 'resetTime': iso(6 * 86400)}]}]}
+
+
+class SavedUsage(Base):
+    """Saved agy accounts: usage reads each saved copy's plan and quota, read-only, a few at a time
+    and within one overall deadline (as agy-auth's usage)."""
+
+    def setUp(self):
+        super().setUp()
+        # dana's token gets the Pro reply, every other one a Free plan with its own windows
+        self.replies = {':loadCodeAssist': lambda r: ASSIST if self.bearer(r) == 'SECRET-access-1' else {'currentTier': {'id': 'free-tier'}},
+                        ':retrieveUserQuotaSummary': lambda r: SUMMARY if self.bearer(r) == 'SECRET-access-1' else SUMMARY_FREE}
+
+    def bearer(self, req):
+        return req.get_header('Authorization')[len('Bearer '):]
+
+    def save(self, sub, name, **kw):
+        raw = cred(sub, name + '@example.com', **kw)
+        self.sign_in(raw)
+        self.ok('add', '--agy', name)
+        return raw
+
+    def urows(self, out, *names):
+        return [l.split() for l in out.splitlines() if l.split()[:2] and (l.split()[0] in names or l.split()[1] in names)]
+
+    def test_usage_reads_every_saved_account(self):
+        self.save('1', 'dana')
+        self.save('2', 'erin')
+        out = self.ok('usage')
+        self.assertRegex(out, r'NAME +PLAN +5H +7D +RESET')
+        self.assertEqual(self.urows(out, 'dana', 'erin'), [
+            ['●', 'erin', 'Free', '▓▓▓▓▓░', '80%', '▓░░░░░', '10%', '5d23h'],     # ● = agy's current sign-in
+            ['dana', 'Pro', '▓▓▓░░░', '38%', '▓▓▓░░░', '45%', '4d23h']])
+        self.assertEqual(sorted({self.bearer(r) for r in self.requests}), ['SECRET-access-1', 'SECRET-access-2'])
+        self.assertEqual(len(self.requests), 4)
+        out = self.ok('usage', '-r')
+        self.assertRegex(out, r'NAME +PLAN +5H LEFT +7D LEFT +RESET')
+        self.assertEqual(self.urows(out, 'dana', 'erin'), [
+            ['●', 'erin', 'Free', '▓▓░░░░', '20%', '▓▓▓▓▓▓', '90%', '5d23h'],
+            ['dana', 'Pro', '▓▓▓▓░░', '62%', '▓▓▓▓░░', '55%', '4d23h']])
+        self.requests.clear()
+        self.ok('ls')
+        self.ok('ls', '--json')
+        self.assertEqual(self.requests, [], 'ls never reads quota')
+
+    def test_usage_verbose_and_json(self):
+        self.save('1', 'dana')
+        self.save('2', 'erin')
+        out = self.ok('usage', '-v')
+        dana = out[out.index(' dana '):]
+        self.assertRegex(dana, r'^ dana +d\*\*\*a@example\.com +Pro')
+        self.assertRegex(dana, r'5h +▓+░+ +38% +resets in 1h59m')
+        self.assertIn('Gemini: 5h 38%  7d 19%', dana)
+        self.assertRegex(out, r'● erin +e\*\*\*n@example\.com +Free')
+        self.assertIn('Gemini: 5h 80%  7d 10%', out)
+        self.assertNotIn('usage not available', out)
+        doc = json.loads(self.ok('usage', '--json'))
+        agy = {a['name']: a for a in doc['accounts'] if a['agent'] == 'agy'}
+        self.assertEqual({n: (a['current'], a['plan'], a['usage']['error']) for n, a in agy.items()},
+                         {'dana': (False, 'Pro', None), 'erin': (True, 'Free', None)})
+        self.assertEqual([(w['window_seconds'], w['used_percent'], w['remaining_percent'], w['group'])
+                          for w in agy['dana']['usage']['windows']], [(18000, 38, 62, 'Gemini'), (604800, 45, 55, 'Claude')])
+        self.assertEqual([g['name'] for g in agy['dana']['usage']['groups']], ['Gemini', 'Claude'])
+        self.assertIsNone(doc['agy']['usage'])                  # the one-row reader is only for no saved account
+
+    def test_an_unsaved_sign_in_is_read_too(self):
+        self.save('1', 'dana')
+        self.sign_in(cred('2', 'erin@example.com'))
+        out = self.ok('usage')
+        self.assertEqual(self.urows(out, 'dana', '(unsaved)'), [
+            ['dana', 'Pro', '▓▓▓░░░', '38%', '▓▓▓░░░', '45%', '4d23h'],
+            ['●', '(unsaved)', 'Free', '▓▓▓▓▓░', '80%', '▓░░░░░', '10%', '5d23h']])
+        un = json.loads(self.ok('usage', '--json'))['agy']['unsaved']
+        self.assertEqual((un['email'], un['plan'], un['usage']['windows'][0]['used_percent']), ('e***n@example.com', 'Free', 80))
+
+    def test_a_refreshed_token_is_never_saved(self):
+        # agy-auth's usage refreshes an expired token in memory only; so does zorua.
+        old = self.save('1', 'dana', expiry='2020-01-01T00:00:00Z')
+        self.replies['oauth2.googleapis.com/token'] = {'access_token': 'SECRET-access-1', 'expires_in': 3600}
+        env = patch.dict(os.environ, {'AGY_AUTH_CLIENT_ID': 'test-client.apps.googleusercontent.com',
+                                      'AGY_AUTH_CLIENT_SECRET': 'test-client-secret'})
+        env.start()
+        self.addCleanup(env.stop)
+        before = (tree_hash(self.store), tree_hash(self.agy_dir), self.kc.read_bytes())
+        for _ in range(2):
+            out = self.ok('usage')
+            self.assertEqual(self.urows(out, 'dana')[0], ['●', 'dana', 'Pro', '▓▓▓░░░', '38%', '▓▓▓░░░', '45%', '4d23h'])
+        self.assertEqual([r.full_url for r in self.requests].count('https://oauth2.googleapis.com/token'), 2)
+        self.assertEqual((tree_hash(self.store), tree_hash(self.agy_dir), self.kc.read_bytes()), before)
+        self.assertEqual(self.za.load_snapshot('dana'), json.loads(old))
+        self.assertEqual(self.token.read_text(), old)
+
+    def test_a_missing_saved_copy_is_an_error_row(self):
+        raw = self.save('1', 'dana')
+        self.save('2', 'erin')
+        (self.store / 'accounts' / (self.za.account_id(json.loads(raw)) + '.json')).unlink()
+        out = self.ok('usage')
+        self.assertEqual(self.urows(out, 'dana')[0][:4], ['dana', '–', 'saved', 'credential'])
+        self.assertEqual(self.urows(out, 'erin')[0][2], 'Free')
+        dana = [a for a in json.loads(self.ok('usage', '--json'))['accounts'] if a['name'] == 'dana'][0]
+        self.assertEqual((dana['plan'], dana['usage']['error'], dana['usage']['windows']), (None, 'missing_auth', []))
+
+    def test_at_most_four_at_a_time(self):
+        for i, n in enumerate(('ann', 'bob', 'cat', 'dan', 'eve', 'fay')):
+            self.save(str(i + 3), n)
+        busy, peak, lock = [0], [0], __import__('threading').Lock()
+
+        def slow(req):
+            with lock:
+                busy[0] += 1
+                peak[0] = max(peak[0], busy[0])
+            time.sleep(0.05)
+            with lock:
+                busy[0] -= 1
+            return SUMMARY_FREE
+        self.replies[':retrieveUserQuotaSummary'] = slow
+        out = self.ok('usage')
+        self.assertEqual(len([r for r in self.urows(out, 'ann', 'bob', 'cat', 'dan', 'eve', 'fay') if '80%' in r]), 6)
+        self.assertLessEqual(peak[0], 4)
+        self.assertGreater(peak[0], 1)
+
+    def test_the_overall_deadline_caps_the_wait(self):
+        self.save('1', 'dana')
+        self.save('2', 'erin')
+        gate = __import__('threading').Event()
+        self.addCleanup(gate.set)
+        stuck = self.replies[':loadCodeAssist']
+
+        def hang(req):                      # erin's request never answers before the deadline
+            if self.bearer(req) != 'SECRET-access-2':
+                return stuck(req)
+            gate.wait(10)
+            import socket
+            return socket.timeout()
+        self.replies[':loadCodeAssist'] = hang
+        with patch.object(self.c, 'AGY_USAGE_DEADLINE', 0.5):
+            t = time.monotonic()
+            out = self.ok('usage')
+            self.assertLess(time.monotonic() - t, 3)
+        self.assertEqual(self.urows(out, 'erin')[0], ['●', 'erin', '–'] + 'quota request timed out (check the network or proxy)'.split())
+        self.assertEqual(self.urows(out, 'dana')[0][1:3], ['Pro', '▓▓▓░░░'])
+        gate.set()
 
 
 class LiveUsage(Base):

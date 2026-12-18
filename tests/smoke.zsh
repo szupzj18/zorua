@@ -260,6 +260,8 @@ ok "grok accounts work through the zsh wrapper"
 
 [[ $(zorua ls) != *Antigravity* ]] || die "no agy section before agy was set up"
 export ZORUA_TEST_KEYCHAIN=$TMP/agy-keychain.json
+# usage reads every saved agy account from Google: a dead proxy keeps this run offline
+export HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1; unset NO_PROXY no_proxy
 agytok=$HOME/.gemini/antigravity-cli/antigravity-oauth-token
 mkdir -p "${agytok:h}"; : > "$agytok"
 contains "$(zorua ls)" "agy   (not signed in)" "agy row shows no sign-in"
@@ -273,7 +275,7 @@ contains "$out" "agy (all shells) -> account: dana" "use switches agy"
 contains "$(<$agytok)" "dana@example.com" "use writes the token file"
 contains "$(<$ZORUA_TEST_KEYCHAIN)" "go-keyring-base64:" "use writes the Keychain item"
 contains "$(zorua ls)" " ● dana" "ls marks the switched agy account"
-contains "$(zorua usage)" "● dana  –     –   –   –" "agy usage is all –"
+contains "$(zorua usage)" "● dana  –     network error (check the network or proxy)" "agy usage reads each saved account"
 contains "$(zorua rm erin)" "removed agy account: erin" "rm deletes a saved agy account"
 [[ $(zorua ls) != *erin* ]] || die "erin is gone from ls"
 unset ZORUA_TEST_KEYCHAIN

@@ -204,16 +204,20 @@ zorua import agy-auth       # copy accounts saved by agy-auth (its store is only
 - Saved copies live in `<config dir>/agy/` (see [Files](#files-and-configuration)); they hold
   the refresh token in plain JSON, 0600 in a 0700 directory.
 - `zorua usage` reads plan and quota the way [agy-auth](https://github.com/fikrilal/agy-auth)
-  does. With no saved account it shows one `agy` row for the current sign-in; saved accounts
-  show `–`. PLAN is Free / Standard / Pro / Ultra (PayGo for a GCP project sign-in); 5H and 7D
+  does: one row per saved account (from its saved copy, `●` on the current one), plus the
+  unsaved sign-in if there is one. With no saved account it shows one `agy` row for the current
+  sign-in. PLAN is Free / Standard / Pro / Ultra (PayGo for a GCP project sign-in); 5H and 7D
   are the lowest share over all of agy's model groups, and RESET belongs to the 7D window. `-r`
-  shows what is left and `-v` adds each group's 5h / weekly share. An expired access token is
-  refreshed in memory only: Zorua never writes agy's keychain item or file for usage, so `agy`
+  shows what is left and `-v` adds each group's 5h / weekly share. Accounts are read 4 at a
+  time within 30 seconds in all (as `agy-auth usage`); one still waiting then shows "quota
+  request timed out". An expired access token is refreshed in memory only: like agy-auth's
+  usage, Zorua never writes a saved copy, agy's keychain item or its file for usage, so `agy`
   refreshes it again later. A failure (signed out, rejected sign-in, a location Antigravity
   does not serve, no network) shows a fixed message and a hint in place of the numbers.
-- `--json` lists agy accounts with `"agent": "agy"` and adds a top-level `agy` object
-  (`live`: `saved`, `unsaved`, `none` or `absent`; `usage` adds `state`, `plan`, `source` and
-  the current sign-in's `usage`).
+- `--json` lists agy accounts with `"agent": "agy"` (with `usage`: their `plan` and `usage`
+  windows, groups and error) and adds a top-level `agy` object (`live`: `saved`, `unsaved`,
+  `none` or `absent`; with no saved account `usage` adds `state`, `plan`, `source` and the
+  current sign-in's `usage`).
 
 ## Usage windows
 
