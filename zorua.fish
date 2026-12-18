@@ -77,9 +77,12 @@ end
 _zorua_run apply $PWD --restore
 
 complete -c zorua -f
-complete -c zorua -n '__fish_use_subcommand' -a 'ls usage tui pick tag doctor setup use login off add rm bind unbind binds hook provider prompt version help'
+complete -c zorua -n '__fish_use_subcommand' -a 'ls usage tui pick tag doctor setup use login off add rm import bind unbind binds hook provider prompt version help'
 complete -c zorua -n '__fish_use_subcommand' -a '(ZORUA_SHELL=fish python3 $ZORUA_CORE names 2>/dev/null)'
 complete -c zorua -n '__fish_seen_subcommand_from use login bind rm tag doctor' -a '(ZORUA_SHELL=fish python3 $ZORUA_CORE names 2>/dev/null)'
 complete -c zorua -n '__fish_seen_subcommand_from tui' -a '--full'
+complete -c zorua -n '__fish_seen_subcommand_from add' -a '--agy --claude --grok --home --no-login --device-auth'
+complete -c zorua -n '__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from agy-auth' -a 'agy-auth'
+complete -c zorua -n '__fish_seen_subcommand_from import; and __fish_seen_subcommand_from agy-auth' -a '--from --dry-run'
 complete -c zorua -n '__fish_seen_subcommand_from usage' -a '-v -r --remaining --used --expiry --json --full mode'
 complete -c zorua -n '__fish_seen_subcommand_from usage; and __fish_seen_subcommand_from mode' -a 'used remaining'

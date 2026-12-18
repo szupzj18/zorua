@@ -169,17 +169,41 @@ Good to know when using Grok accounts:
 - `~/.grok` also holds the `grok` program itself, so `zorua rm` never deletes it, even with
   `--purge`, when it is registered as an account.
 
-### Antigravity CLI (`agy`): shown, not switched
+### Antigravity CLI (`agy`): one global sign-in, saved and switched
 
-`agy` has one global sign-in per OS user: it keeps it in the system keychain and
-`~/.gemini/antigravity-cli/`, shares it with the Antigravity app and IDE extensions, and has
-no variable that moves its home. So it is not an account kind: there is no `zorua add`, `use`,
-`login`, `bind` or `rm` for it. Once `~/.gemini/antigravity-cli/` exists, `zorua` and
-`zorua usage` add one `agy` row that says whether it is signed in (`(current sign-in)` or
-`(not signed in)`), judged only by whether `antigravity-oauth-token` exists; Zorua never
-opens that file. PLAN and usage are `–`: agy has no usage interface Zorua can read (its own
-`/usage` screen is the place to look). `--json` leaves it out. Sign in and out inside `agy`
-itself.
+`agy` has one sign-in per OS user, not per shell: it keeps it in the system keychain (macOS:
+item `gemini` / `antigravity`) and in `~/.gemini/antigravity-cli/antigravity-oauth-token`,
+and has no variable that moves its home. So Zorua saves copies of that sign-in and switches
+it globally, the way [agy-auth](https://github.com/fikrilal/agy-auth) does:
+
+```sh
+agy                         # sign in inside agy as usual
+zorua add --agy work        # save the current sign-in as "work"
+agy                         # sign in again with another Google account
+zorua add --agy personal
+zorua use work              # write "work" back as agy's sign-in (keychain + token file)
+zorua rm personal           # forget a saved copy; agy's live sign-in is not touched
+zorua import agy-auth       # copy accounts saved by agy-auth (its store is only read)
+```
+
+- `zorua` / `zorua ls` list every saved agy account; `●` marks the one agy is signed in to.
+  A sign-in that is not saved shows as `● (unsaved)`. PLAN and usage are `–`.
+- `zorua use <agy-account>` changes agy for every shell and every new agy process; restart
+  running agy sessions. Before it replaces the sign-in it backs up the current one, gives each
+  account back its own `installation_id`, and points `settings.json` at the account's Google
+  Cloud project (or removes that block). `zorua use -` / `zorua off` leave agy alone.
+- Sign in, sign out and re-sign in inside agy itself; then `zorua add --agy <name>` again
+  refreshes the saved copy. `zorua login` and `zorua bind` do not apply to agy, and
+  `zorua <agy-account>` (one-shot) is refused.
+- `zorua import agy-auth [--from DIR] [--dry-run]` reads agy-auth's `registry.json` and
+  `accounts/<id>.json` (decrypting them with its `encryption.key` when needed) from
+  `$AGY_AUTH_HOME`, `~/Library/Application Support/agy-auth` (macOS) or `~/.config/agy-auth`,
+  keeps agy-auth's account ids, and names each account after its alias, else the email's
+  local part. It never writes there.
+- Saved copies live in `<config dir>/agy/` (see [Files](#files-and-configuration)); they hold
+  the refresh token in plain JSON, 0600 in a 0700 directory.
+- `--json` lists agy accounts with `"agent": "agy"` and adds a top-level `agy` object
+  (`live`: `saved`, `unsaved`, `none` or `absent`).
 
 ## Usage windows
 
@@ -430,7 +454,8 @@ are blanked, so a relay's model names do not leak into another provider.
 | `zorua usage -r` / `--remaining`, `--used` | Show the share left (`5H LEFT` / `7D LEFT`, bars full when much is left) instead of the share used; `--json` always has both `used_percent` and `remaining_percent` |
 | `zorua usage mode [used\|remaining]` | Save the default for `zorua usage` in `prefs.json` (flags win; no argument prints it; default `used`) |
 | `zorua usage -v` / `zorua ls -v` | Detailed blocks per account (home, bars, credits) |
-| (agy) | `zorua` / `zorua usage` show one `agy` row for its single global sign-in (PLAN and usage `–`); it is only shown, never switched |
+| `zorua add --agy <name>` | Save agy's current sign-in as an account (see [agy](#antigravity-cli-agy-one-global-sign-in-saved-and-switched)) |
+| `zorua import agy-auth [--from DIR] [--dry-run]` | Copy the accounts saved by agy-auth (its store is only read) |
 | `zorua tui [--full]` | Interactive full-screen picker: accounts and providers with usage; Enter switches this shell (same as `zorua use`), `o` = off, `r` = refresh, `q` = quit (see [Interactive picker](#interactive-picker)) |
 | `zorua tag <name> [+tag …] [-tag …]` | View or edit account/provider labels in `tags.json` |
 | `zorua pick --kind codex\|claude [--needs tags] [--avoid tags] [--model ID-or-prefix] [--json] [--full]` | Recommend an eligible account or provider, explain the choice and list alternatives |
@@ -442,7 +467,7 @@ are blanked, so a relay's model names do not leak into another provider.
 | `zorua add … --home DIR` | Register an existing directory instead |
 | `zorua add … --no-login` / `--device-auth` | Skip sign-in / headless sign-in (Codex, Grok) |
 | `zorua login <name>` | (Re)run the sign-in of one account |
-| `zorua use <name>` / `zorua use -` / `zorua off` | Switch this shell to an account / back to defaults |
+| `zorua use <name>` / `zorua use -` / `zorua off` | Switch this shell to an account / back to defaults (an agy account switches agy for every shell) |
 | `zorua off providers` | Clear only the providers of this shell, keep the accounts |
 | `zorua <name> [args…]` | One-shot: run `codex`, `claude` or `grok` under that account |
 | `zorua bind [name]` / `unbind [dir]` / `binds` | Manage directory bindings |
@@ -456,7 +481,7 @@ are blanked, so a relay's model names do not leak into another provider.
 | `zorua model <alias> --save` | Pick it and also make it the provider's default for every new shell |
 | `zorua provider models <name> [add\|rm\|fetch]` | Manage a provider's model catalog |
 | `zorua provider models <name> default [<alias\|id>\|-]` | Show / set the provider's default model (stored in `providers.json`; a new id is added to the catalog). `-` (Claude only) drops it so `claude` follows its own `/model` choice |
-| `zorua rm <name> [--purge]` | Unregister an account (data kept unless `--purge` or confirmed) |
+| `zorua rm <name> [--purge]` | Unregister an account (data kept unless `--purge` or confirmed; an agy account's saved copy is deleted, its live sign-in kept) |
 | `zorua hook install\|remove\|status\|refresh` | Claude usage relay (see above) |
 | `zorua prompt` | Print the prompt marker |
 | `zorua version` / `zorua help` | Version / help |
@@ -491,7 +516,7 @@ serves every shell.
 ## Files and configuration
 
 ```text
-~/.zorua/                              the program: zorua_core.py, zorua_providers.py, zorua_statusline.py, zorua_tui.py, zorua.{zsh,bash,fish}
+~/.zorua/                              the program: zorua_core.py, zorua_providers.py, zorua_statusline.py, zorua_tui.py, zorua_agy.py, zorua.{zsh,bash,fish}
 ~/.config/zorua/accounts.tsv           Codex accounts       <name>\t<CODEX_HOME>
 ~/.config/zorua/claude-accounts.tsv    Claude Code accounts <name>\t<CLAUDE_CONFIG_DIR>
 ~/.config/zorua/grok-accounts.tsv      Grok CLI accounts    <name>\t<GROK_HOME>
@@ -500,6 +525,7 @@ serves every shell.
 ~/.config/zorua/prefs.json             display preferences (`usage_mode`: used or remaining)
 ~/.config/zorua/usage-cache.json       shared 30-second Codex and Grok usage cache (0600; no tokens)
 ~/.config/zorua/bindings.tsv           directory bindings   <name>\t<path>
+~/.config/zorua/agy/                   saved agy sign-ins: registry.json, accounts/<id>.json (0600), accounts/<id>.installation_id, backups/ (last 5 of each)
 ~/.config/zorua/providers.json         Claude Code and Codex providers with Keychain references on macOS (file fallback mode 0600); run/<name>.settings.json is generated
 ~/.codex  ~/.codex-<name>/             Codex homes     (untouched)
 ~/.claude-<name>/                      Claude Code config directories

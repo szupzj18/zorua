@@ -144,10 +144,23 @@ test -d $HOME/.grok-gx; and die "rm --purge must delete the grok home"
 set -gx PATH $gpath
 ok "grok accounts"
 
-mkdir -p $HOME/.gemini/antigravity-cli; and touch $HOME/.gemini/antigravity-cli/antigravity-oauth-token
-contains_str (zorua ls | string collect) "agy   (current sign-in)  –" "agy row shows the current sign-in"
-contains_str (zorua usage | string collect) "agy   –     –   –   –" "agy usage is all –"
-ok "agy sign-in"
+set -gx ZORUA_TEST_KEYCHAIN $tmp/agy-keychain.json
+set -l agytok $HOME/.gemini/antigravity-cli/antigravity-oauth-token
+mkdir -p $HOME/.gemini/antigravity-cli; and touch $agytok
+contains_str (zorua ls | string collect) "agy   (not signed in)" "agy row shows no sign-in"
+echo '{"id_token_email":"dana@example.com","token":{"access_token":"fake-a1","refresh_token":"fake-r1","expiry":"2030-01-01T00:00:00Z"}}' > $agytok
+contains_str (zorua add --agy dana | string collect) "added agy account: dana" "add --agy saves the sign-in"
+echo '{"id_token_email":"erin@example.com","token":{"access_token":"fake-a2","refresh_token":"fake-r2","expiry":"2030-01-01T00:00:00Z"}}' > $agytok
+contains_str (zorua ls | string collect) "● (unsaved)" "a new agy sign-in is marked unsaved"
+zorua add --agy erin >/dev/null; or die "add --agy erin"
+contains_str (zorua use dana | string collect) "agy (all shells) -> account: dana" "use switches agy"
+contains_str (cat $agytok | string collect) "dana@example.com" "use writes the token file"
+contains_str (cat $ZORUA_TEST_KEYCHAIN | string collect) "go-keyring-base64:" "use writes the Keychain item"
+contains_str (zorua usage | string collect) "● dana  –     –   –   –" "agy usage is all –"
+contains_str (zorua rm erin | string collect) "removed agy account: erin" "rm deletes a saved agy account"
+string match -q -- "*erin*" (zorua ls | string collect); and die "erin is gone from ls"
+set -e ZORUA_TEST_KEYCHAIN
+ok "agy accounts"
 
 # ---- providers ----------------------------------------------------------------
 mkdir -p $HOME/.claude

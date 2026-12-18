@@ -29,6 +29,7 @@ from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # sibling module, also under python3 -I
 import zorua_providers as zp  # noqa: E402
+import zorua_agy as za  # noqa: E402
 
 VERSION = "0.7.1"
 HOME = os.path.expanduser("~")
@@ -47,7 +48,7 @@ USAGE_MODES = ("used", "remaining")
 SHELL = os.environ.get("ZORUA_SHELL", "zsh")
 RESERVED = {"doctor", "tag", "pick", "tui", "provider", "launch", "model", "ls", "list", "status", "usage", "setup", "use", "login", "off", "reset",
             "unset", "help", "add", "rm", "bind", "unbind", "binds", "version",
-            "prompt", "apply", "names", "hook", "-h", "--help", "-v", "--version"}
+            "prompt", "apply", "names", "hook", "import", "-h", "--help", "-v", "--version"}
 
 
 # --------------------------------------------------------------------------
@@ -187,21 +188,37 @@ def grok_accounts():
 
 REGISTRY_FILES = {"codex": ACCOUNT_FILE, "claude": CLAUDE_FILE, "grok": GROK_FILE}
 
-# Antigravity CLI (agy) keeps one sign-in per OS user (the system keychain plus
-# ~/.gemini/antigravity-cli) and has no home variable, so it is not an account kind:
-# ls / usage show whether it is signed in, and zorua never switches it.
-AGY_DIR = os.path.join(HOME, ".gemini", "antigravity-cli")
+# Antigravity CLI (agy) keeps one sign-in per OS user (the macOS Keychain plus
+# ~/.gemini/antigravity-cli) and has no home variable. zorua saves copies of that sign-in
+# (zorua_agy) and `zorua use` writes one back: a global switch, not a per-shell one.
+AGY_DIR = za.agy_dir()
 
 
-def agy_state():
-    """-> None when agy was never set up here, else "ok" (signed in) or "none".
-    Only checks that the sign-in file exists; it is never opened."""
-    if not os.path.isdir(AGY_DIR):
+def agy_names():
+    return za.names()
+
+
+def agy_view():
+    """-> None when agy is neither set up here nor has saved accounts (nothing touches the
+    Keychain then), else {"rows": [(account, is_current)], "live": "saved" | "unsaved" | "none",
+    "unsaved": {"id", "email", ...} of an unsaved live sign-in or None, "error": str or None}."""
+    if not za.has_state():
         return None
-    return "ok" if os.path.exists(os.path.join(AGY_DIR, "antigravity-oauth-token")) else "none"
+    try:
+        rows, live, unsaved = za.entries()
+    except (za.AgyError, OSError) as e:
+        return {"rows": [], "live": "none", "unsaved": None, "error": str(e)}
+    return {"rows": rows, "live": "none" if live == "absent" else live, "unsaved": unsaved, "error": None}
+
+
+def agy_who(a, hide):
+    who = hide(a.get("email") or "") or a.get("id", "")
+    return who + (" [%s]" % a["project_id"] if a.get("project_id") else "")
 
 
 def registry(kind):
+    if kind == "agy":
+        return {n: n for n in agy_names()}
     if is_provider(kind):
         return {n: n for n, p in zp.load(CONFIG_DIR).items() if zp.agent(p) == PROVIDER_AGENT[kind]}
     return dict(read_tsv(REGISTRY_FILES[kind]))
@@ -214,6 +231,8 @@ def kind_of(name):
         return "claude"
     if name in dict(grok_accounts()):
         return "grok"
+    if name in agy_names():
+        return "agy"
     p = zp.load(CONFIG_DIR).get(name)
     if p is not None:
         return AGENT_PROVIDER[zp.agent(p)]
@@ -221,7 +240,7 @@ def kind_of(name):
 
 
 def all_names():
-    return [n for n, _, _ in all_accounts()] + list(zp.load(CONFIG_DIR))
+    return [n for n, _, _ in all_accounts()] + agy_names() + list(zp.load(CONFIG_DIR))
 
 
 def all_accounts():
@@ -498,7 +517,7 @@ def remaining_of(used):
     return max(0, min(100, 100 - used))
 
 
-def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda s: s):
+def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda s: s, agy=None):
     """Machine-readable ls / usage for other front ends. Never includes tokens or provider keys;
     `hide` masks the emails."""
     accounts = []
@@ -523,12 +542,24 @@ def emit_json(all_acc, info, live, claude_age, claude_expired=None, hide=lambda 
                                          "reset_after_seconds": w.get("reset_after_seconds")})
         accounts.append({"name": n, "agent": k, "home": h, "state": i["state"],
                          "email": hide(i["email"]), "plan": i["plan"], "until": i["until"], "usage": u})
+    # agy accounts: "current" = agy's global sign-in (one for all shells); usage is not read yet.
+    for a, current in (agy or {}).get("rows", []):
+        accounts.append({"name": a.get("name") or a["id"], "agent": "agy", "home": None, "state": "ok",
+                         "email": hide(a.get("email") or None), "plan": None, "until": None,
+                         "id": a["id"], "project_id": a.get("project_id") or None, "current": current,
+                         "usage": {"windows": [], "error": None, "age_seconds": None, "expired": None,
+                                   "relay": None, "shadowed_by": None}})
     providers = [{"name": n, "agent": zp.agent(p), "endpoint": zp.endpoint(p), "models": zp.models(p)}
                  for n, p in zp.load(CONFIG_DIR).items()]
     bindings = [{"name": n, "dir": d, "kind": kind_of(n)} for n, d in read_tsv(BINDING_FILE)]
-    print(json.dumps({"version": VERSION, "generated_at": int(time.time()),
-                      "accounts": accounts, "providers": providers, "bindings": bindings},
-                     ensure_ascii=False, indent=2))
+    doc = {"version": VERSION, "generated_at": int(time.time()),
+           "accounts": accounts, "providers": providers, "bindings": bindings}
+    if agy is not None:
+        # live: "saved" (a saved account is signed in), "unsaved" (signed in, not saved), "none"
+        un = agy["unsaved"]
+        doc["agy"] = {"live": agy["live"], "error": agy["error"],
+                      "unsaved": {"id": un["id"], "email": hide(un["email"] or None)} if un else None}
+    print(json.dumps(doc, ensure_ascii=False, indent=2))
 
 
 def read_codex_info(home):
@@ -843,10 +874,12 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
         return "\033[%sm%s\033[0m" % (code, s) if color and code else s
 
     info, live, claude_age, claude_expired = collect_usage(all_acc, online)
-    hide = email_masker([i["email"] for i in info.values()], full)
+    agy = agy_view()
+    agy_emails = [a.get("email") for a, _ in agy["rows"]] + [(agy["unsaved"] or {}).get("email")] if agy else []
+    hide = email_masker([i["email"] for i in info.values()] + agy_emails, full)
 
     if as_json:
-        emit_json(all_acc, info, live, claude_age, claude_expired, hide)
+        emit_json(all_acc, info, live, claude_age, claude_expired, hide, agy)
         return
 
     def pct_code(p):
@@ -924,7 +957,6 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
 
     groups = [(k, [(n, h) for n, h in accts if kind[n] == k]) for k in ("codex", "claude", "grok")]
     groups = [(k, g) for k, g in groups if g]
-    agy = agy_state()
     titled = len(groups) + bool(agy) > 1          # headings only when more than one agent is present
 
     def heading(k):
@@ -993,26 +1025,39 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
                 rows.append(row + ([(exp, ecode)] if has_exp else []))
             table(rows, head(*(["  NAME", "ACCOUNT", "PLAN"] + (["EXPIRES"] if has_exp else []))))
 
-    # agy: one row for its single global sign-in; no plan or usage can be read, so both are "–".
+    # agy: its saved accounts; ● marks the one agy is signed in to (global, not per shell).
+    # No plan or usage is read, so both are "–".
     if agy:
         if groups:
             print()
         heading("agy")
-        agy_who = "(current sign-in)" if agy == "ok" else "(not signed in)"
+        arows = [(("● " if c else "  ") + (a.get("name") or a["id"]), agy_who(a, hide), c) for a, c in agy["rows"]]
+        if agy["unsaved"]:
+            arows.append(("● (unsaved)", agy_who(agy["unsaved"], hide), True))
+        msg = agy["error"] or (None if arows else "(not signed in)")
         if verbose:
             sep = paint("2", " " + "─" * 58)
-            print(sep)
-            print("   %s  %s  %s" % (paint("1", "%-10s" % "agy"), agy_who, paint("2", "–")))
-            print("   " + paint("2", short(AGY_DIR)))
-            if online:
-                print("   " + paint("2", "usage not available (agy has no readable usage interface)"))
+            for (label_, who_, c), a in zip(arows, [a for a, _ in agy["rows"]] + [agy["unsaved"]]):
+                print(sep)
+                print(" %s %s  %s  %s" % (paint("36", "●") if c else " ", paint("1", "%-10s" % label_[2:]), who_, paint("2", "–")))
+                print("   " + paint("2", a["id"]))
+                if online:
+                    print("   " + paint("2", "usage not available"))
+            if msg:
+                print(sep)
+                print("   %s  %s" % (paint("1", "%-10s" % "agy"), paint("31", msg) if agy["error"] else msg))
+                print("   " + paint("2", short(AGY_DIR)))
             print(sep)
         elif online:
-            row = [("  agy", None), ("–", "2")]
-            table([row + ([("–", "2")] * 3 if agy == "ok" else [(agy_who, "31")])],
-                  head(*(["  NAME", "PLAN", "5H LEFT", "7D LEFT", "RESET"] if remaining else ["  NAME", "PLAN", "5H", "7D", "RESET"])))
+            rows = [[(label_, None), ("–", "2")] + [("–", "2")] * 3 for label_, _, _ in arows]
+            if msg:
+                rows.append([("  agy", None), (msg, "31") if agy["error"] else ("–", "2")] + [("–", "2")] * 3)
+            table(rows, head(*(["  NAME", "PLAN", "5H LEFT", "7D LEFT", "RESET"] if remaining else ["  NAME", "PLAN", "5H", "7D", "RESET"])))
         else:
-            table([[("  agy", None), (agy_who, None), ("–", "2")]], head("  NAME", "ACCOUNT", "PLAN"))
+            rows = [[(label_, None), (who_, None), ("–", "2")] for label_, who_, _ in arows]
+            if msg:
+                rows.append([("  agy", None), (msg, "31" if agy["error"] else None), ("–", "2")])
+            table(rows, head("  NAME", "ACCOUNT", "PLAN"))
 
     provs = zp.load(CONFIG_DIR)
     pcur = {a: os.environ.get(VARS[k], "") for k, a in PROVIDER_AGENT.items()}
@@ -1054,8 +1099,12 @@ def render(online, verbose, expiry=False, as_json=False, full=False, remaining=F
         for n, _ in accts:
             if kind[n] == "grok" and any(w[1] is None for w in windows(n)[2]):
                 notes.append("%s: Grok reported when its usage period resets but not how much of it is used" % n)
-    if agy:
-        notes.append("agy: one global sign-in; zorua shows it but does not switch it")
+    if agy and agy["unsaved"]:
+        notes.append("agy: the current sign-in is not saved; save it with  zorua add --agy <name>")
+    elif agy and agy["rows"]:
+        notes.append("agy: ● is agy's sign-in for every shell; zorua use <name> switches it (restart agy after)")
+    elif agy and not agy["error"]:
+        notes.append("agy: sign in with agy, then save the sign-in with  zorua add --agy <name>")
     if stale[0] and show_exp:
         notes.append("⚠ expired or within 7 days (date comes from the cached sign-in token, may be stale)")
     if not online:
@@ -1681,6 +1730,8 @@ def cmd_use(args, st):
     if msel and not is_provider(kind):
         err("zorua: only providers have models; '%s' is an account" % name)
         return 1
+    if kind == "agy":
+        return use_agy(name)
     home = registry(kind)[name]
     if is_provider(kind):
         agent = PROVIDER_AGENT[kind]
@@ -1709,6 +1760,19 @@ def cmd_use(args, st):
     print("this shell -> %s account: %s" % (kind, name))
     st.remember(kind)
     st.prompt()
+    return 0
+
+
+def use_agy(name):
+    """agy has one sign-in per OS user: switching it is global (every shell, every new agy)."""
+    try:
+        _, notes = za.switch(name)
+    except (za.AgyError, OSError) as e:
+        err("zorua: %s" % e)
+        return 1
+    print("agy (all shells) -> account: %s" % name)
+    for n in notes:
+        print("  " + n)
     return 0
 
 
@@ -1851,6 +1915,9 @@ def cmd_login(args):
     if is_provider(kind):
         err("zorua: '%s' is a provider (API key); it has no login" % args[0])
         return 1
+    if kind == "agy":
+        err("zorua: agy signs in inside agy: run agy and sign in, then  zorua add --agy %s  saves it again" % args[0])
+        return 1
     home = registry(kind)[args[0]]
     if kind == "grok":
         return run_grok_login(home)
@@ -1869,7 +1936,7 @@ def seed_claude_settings(home):
 
 
 def cmd_add(args):
-    name, home_override, do_login, device, claude, grok = "", "", True, False, False, False
+    name, home_override, do_login, device, claude, grok, agy = "", "", True, False, False, False, False
     i = 0
     while i < len(args):
         a = args[i]
@@ -1888,6 +1955,8 @@ def cmd_add(args):
             claude = True
         elif a == "--grok":
             grok = True
+        elif a == "--agy":
+            agy = True
         elif a.startswith("-"):
             err("zorua add: unknown flag %s" % a)
             return 1
@@ -1898,8 +1967,14 @@ def cmd_add(args):
             return 1
         i += 1
     if not name:
-        err("usage: zorua add <name> [--claude | --grok] [--home DIR] [--no-login] [--device-auth]")
+        err("usage: zorua add <name> [--claude | --grok] [--home DIR] [--no-login] [--device-auth]\n"
+            "       zorua add --agy <name>   (save agy's current sign-in)")
         return 1
+    if agy:
+        if claude or grok or home_override or device:
+            err("zorua add: --agy saves agy's current sign-in; it takes only a name")
+            return 1
+        return add_agy(name)
     if claude and grok:
         err("zorua add: --claude and --grok are different agents; pick one")
         return 1
@@ -1949,6 +2024,64 @@ def cmd_add(args):
     return 0
 
 
+def add_agy(name):
+    if not valid_name(name):
+        err("zorua: name must match [A-Za-z0-9_-] and not collide with a command: %s" % name)
+        return 1
+    existing = kind_of(name)
+    if existing and existing != "agy":
+        err("zorua: account '%s' already exists (%s)" % (name, existing))
+        return 1
+    try:
+        a, created, warnings = za.save_current(name)
+    except (za.AgyError, OSError) as e:
+        err("zorua: %s" % e)
+        return 1
+    hide = email_masker([a.get("email")])
+    print("%s agy account: %s -> %s (%s)" % ("added" if created else "updated", name, agy_who(a, hide), a["id"]))
+    for w in warnings:
+        print("  " + w)
+    return 0
+
+
+def cmd_import(args):
+    """zorua import agy-auth [--from DIR] [--dry-run] [--full]: copy agy-auth's saved accounts (read-only)."""
+    usage = "usage: zorua import agy-auth [--from DIR] [--dry-run]"
+    if args[:1] != ["agy-auth"]:
+        err(usage)
+        return 1
+    src, dry, full, i = None, False, False, 1
+    while i < len(args):
+        if args[i] == "--from" and i + 1 < len(args):
+            src = os.path.expanduser(args[i + 1])
+            i += 2
+            continue
+        if args[i] == "--dry-run":
+            dry = True
+        elif args[i] == "--full":
+            full = True
+        else:
+            err(usage)
+            return 1
+        i += 1
+    try:
+        src = za.find_agy_auth_dir(src)
+        mine = set(agy_names())
+        results = za.import_agy_auth(src, [n for n in all_names() if n not in mine], dry)
+    except (za.AgyError, OSError) as e:
+        err("zorua: %s" % e)
+        return 1
+    hide = email_masker([a.get("email") for _, _, a, _ in results], full)
+    print("%s agy-auth (%s), read-only:" % ("dry run, would import from" if dry else "imported from", short(src)))
+    if not results:
+        print("  no accounts")
+    for status, name, a, reason in results:
+        print("  %-8s %-14s %s%s" % (status, name, agy_who(a, hide), "  (%s)" % reason if reason else ""))
+    if not dry and any(r[0] != "skipped" for r in results):
+        print("switch with  zorua use <name>")
+    return 1 if results and all(r[0] == "skipped" for r in results) else 0
+
+
 def cmd_rm(args):
     name = args[0] if args else ""
     purge = len(args) > 1 and args[1] == "--purge"
@@ -1965,6 +2098,17 @@ def cmd_rm(args):
         return 1
     if is_provider(kind):
         return provider_rm([name])
+    if kind == "agy":
+        try:
+            _, was_live = za.remove(name)
+        except (za.AgyError, OSError) as e:
+            err("zorua: %s" % e)
+            return 1
+        remove_tags(name)
+        print("removed agy account: %s (its saved sign-in is deleted)" % name)
+        if was_live:
+            print("agy is still signed in to it; sign out inside agy, or switch with  zorua use <name>")
+        return 0
     home = registry(kind)[name]
     if home == os.environ.get(VARS[kind], ""):
         err("zorua: '%s' is active in this shell; run 'zorua use -' first" % name)
@@ -2004,6 +2148,9 @@ def cmd_bind(args, st):
     if kind is None:
         names = all_names()
         err("zorua: unknown account '%s' (accounts: %s)" % (name, " ".join(names)))
+        return 1
+    if kind == "agy":
+        err("zorua: agy has one sign-in for every shell, so it cannot follow a directory; switch with  zorua use %s" % name)
         return 1
     rows, existed = [], False
     for n, p in read_tsv(BINDING_FILE):
@@ -2822,9 +2969,13 @@ HELP = """  zorua                         list accounts, emails, plan and subscr
   zorua usage mode [used|remaining]  save the default for zorua usage; no argument prints it
                                 add --expiry (or ZORUA_EXPIRY=1) to show Codex subscription end dates;
                                 hidden by default because they come from a cached token and can be stale
-  agy (Antigravity CLI)         has one global sign-in (no home variable): zorua ls / usage show
-                                whether it is signed in, with PLAN and usage as –; zorua only shows
-                                it and never switches it (no add / use / login / bind / rm)
+  agy (Antigravity CLI)         has one sign-in for every shell (no home variable); zorua saves
+                                copies of it and switches it globally (PLAN and usage show as –):
+  zorua add --agy <name>        save agy's current sign-in (sign in with agy first)
+  zorua use <agy-account>       make it agy's sign-in for every shell; restart running agy
+  zorua rm <agy-account>        delete the saved copy (agy's live sign-in is kept)
+  zorua import agy-auth [--from DIR] [--dry-run]
+                                copy accounts saved by agy-auth (its store is only read)
   zorua tag <name> [+tag ...] [-tag ...]  view/edit account or provider labels
   zorua pick --kind codex|claude [--needs tags] [--avoid tags] [--model ID-or-prefix] [--json]
                                 recommend by remaining 7d then 5h quota; shared emails use one pool
@@ -3022,6 +3173,8 @@ def main(argv):
         apply_binding(st, rest[0] if rest else cwd())
     elif sub == "names":
         print("\n".join(all_names()))
+    elif sub == "import":
+        rc = cmd_import(rest)
     else:
         sub, _, msel = sub.partition(":")
         kind = kind_of(sub)
@@ -3035,6 +3188,9 @@ def main(argv):
                 return 1
             fn = launch_claude if PROVIDER_AGENT[kind] == "claude" else launch_codex
             return fn(sub, rest, msel)
+        if kind == "agy":
+            err("zorua: '%s' is an agy account; agy has one sign-in for every shell: zorua use %s, then run agy" % (sub, sub))
+            return 1
         if kind:
             home = registry(kind)[sub]
             EMIT.flush()

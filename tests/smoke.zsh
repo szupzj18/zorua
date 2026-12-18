@@ -256,15 +256,28 @@ zorua rm gx --purge >/dev/null
 [[ ! -d $HOME/.grok-gx ]] || die "rm --purge must delete the grok home"
 ok "grok accounts work through the zsh wrapper"
 
-# ---- 11c. agy: one global sign-in, shown only (the token file is never read) ----
+# ---- 11c. agy: one global sign-in, saved and switched (fake Keychain) ----
 
 [[ $(zorua ls) != *Antigravity* ]] || die "no agy section before agy was set up"
-mkdir -p "$HOME/.gemini/antigravity-cli"; : > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-out=$(zorua ls)
-contains "$out" "agy   (current sign-in)  –" "agy row shows the current sign-in"
-contains "$out" "zorua shows it but does not switch it" "agy note says it is not switched"
-contains "$(zorua usage)" "agy   –     –   –   –" "agy usage is all –"
-ok "agy sign-in is listed without being switched"
+export ZORUA_TEST_KEYCHAIN=$TMP/agy-keychain.json
+agytok=$HOME/.gemini/antigravity-cli/antigravity-oauth-token
+mkdir -p "${agytok:h}"; : > "$agytok"
+contains "$(zorua ls)" "agy   (not signed in)" "agy row shows no sign-in"
+print -r -- '{"id_token_email":"dana@example.com","token":{"access_token":"fake-a1","refresh_token":"fake-r1","expiry":"2030-01-01T00:00:00Z"}}' > "$agytok"
+contains "$(zorua add --agy dana)" "added agy account: dana" "add --agy saves the sign-in"
+print -r -- '{"id_token_email":"erin@example.com","token":{"access_token":"fake-a2","refresh_token":"fake-r2","expiry":"2030-01-01T00:00:00Z"}}' > "$agytok"
+contains "$(zorua ls)" "● (unsaved)" "a new agy sign-in is marked unsaved"
+zorua add --agy erin >/dev/null || die "add --agy erin"
+out=$(zorua use dana) || die "zorua use dana"
+contains "$out" "agy (all shells) -> account: dana" "use switches agy"
+contains "$(<$agytok)" "dana@example.com" "use writes the token file"
+contains "$(<$ZORUA_TEST_KEYCHAIN)" "go-keyring-base64:" "use writes the Keychain item"
+contains "$(zorua ls)" " ● dana" "ls marks the switched agy account"
+contains "$(zorua usage)" "● dana  –     –   –   –" "agy usage is all –"
+contains "$(zorua rm erin)" "removed agy account: erin" "rm deletes a saved agy account"
+[[ $(zorua ls) != *erin* ]] || die "erin is gone from ls"
+unset ZORUA_TEST_KEYCHAIN
+ok "agy accounts: add, ls, use, rm"
 
 # ---- 12. providers ---------------------------------------------------------------
 

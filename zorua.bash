@@ -81,11 +81,20 @@ _zorua_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} names
   names=$(ZORUA_SHELL=bash python3 "$ZORUA_CORE" names 2>/dev/null)
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "ls usage tui pick tag doctor setup use login off add rm bind unbind binds hook provider prompt version help $names" -- "$cur"))
+    COMPREPLY=($(compgen -W "ls usage tui pick tag doctor setup use login off add rm import bind unbind binds hook provider prompt version help $names" -- "$cur"))
   else
     case ${COMP_WORDS[1]} in
       use|login|bind|rm|tag|doctor) COMPREPLY=($(compgen -W "$names" -- "$cur")) ;;
       tui) COMPREPLY=($(compgen -W "--full" -- "$cur")) ;;
+      add) COMPREPLY=($(compgen -W "--agy --claude --grok --home --no-login --device-auth" -- "$cur")) ;;
+      import)
+        if [ "$COMP_CWORD" -eq 2 ]; then
+          COMPREPLY=($(compgen -W "agy-auth" -- "$cur"))
+        elif [ "${COMP_WORDS[COMP_CWORD-1]}" = --from ]; then
+          COMPREPLY=($(compgen -d -- "$cur"))
+        else
+          COMPREPLY=($(compgen -W "--from --dry-run" -- "$cur"))
+        fi ;;
       usage)
         if [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[2]}" = mode ]; then
           COMPREPLY=($(compgen -W "used remaining" -- "$cur"))

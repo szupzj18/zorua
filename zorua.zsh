@@ -84,17 +84,25 @@ _zorua() {
   names=(${(f)"$(ZORUA_SHELL=zsh python3 $ZORUA_CORE names 2>/dev/null)"})
   if (( CURRENT == 2 )); then
     _alternative \
-      'subcommands:zorua command:(ls usage tui pick tag doctor setup use login off add rm bind unbind binds hook provider prompt version help)' \
+      'subcommands:zorua command:(ls usage tui pick tag doctor setup use login off add rm import bind unbind binds hook provider prompt version help)' \
       "accounts:codex account:($names)"
   elif (( CURRENT == 3 )); then
     case $words[2] in
       use|login|bind|tag|doctor) _wanted accounts expl 'account or provider' compadd -- $names ;;
-      rm) _wanted accounts expl 'codex account' compadd -- ${names:#default} ;;
+      rm) _wanted accounts expl 'account' compadd -- ${names:#default} ;;
+      add) _wanted opts expl 'add option' compadd -- --agy --claude --grok --home --no-login --device-auth ;;
+      import) _wanted sources expl 'import from' compadd -- agy-auth ;;
       tui) _wanted opts expl 'tui option' compadd -- --full ;;
       usage) _wanted opts expl 'usage option' compadd -- -v -r --remaining --used --expiry --json --full mode ;;
     esac
   elif (( CURRENT == 4 )) && [[ $words[2] == usage && $words[3] == mode ]]; then
     _wanted modes expl 'usage mode' compadd -- used remaining
+  elif (( CURRENT >= 4 )) && [[ $words[2] == import && $words[3] == agy-auth ]]; then
+    if [[ $words[CURRENT-1] == --from ]]; then
+      _files -/
+    else
+      _wanted opts expl 'import option' compadd -- --from --dry-run
+    fi
   fi
 }
 (( $+functions[compdef] )) && compdef _zorua zorua

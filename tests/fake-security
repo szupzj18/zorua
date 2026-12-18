@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Keychain double. With no explicit temp store, fail without touching any Keychain."""
+"""Keychain double. With no explicit temp store, fail without touching any Keychain.
+
+Items of the "zorua" service are keyed by account name; any other service is
+keyed "<service>/<account>" (agy's item is "gemini/antigravity").
+"""
 import json
 import os
 import shlex
@@ -21,12 +25,36 @@ if a == ['-i']:
 elif a[0] == 'add-generic-password':
     sys.stderr.write('a password must never be passed in argv')
     sys.exit(2)
-account = a[a.index('-a') + 1]
-if a[0] == 'add-generic-password':
-    data[account] = bytes.fromhex(a[a.index('-X') + 1]).decode()
+
+
+def arg(*flags):
+    for f in flags:
+        if f in a:
+            return a[a.index(f) + 1]
+    return None
+
+
+service = arg('-s') or 'zorua'
+account = arg('-a', '-wa')
+key = account if service == 'zorua' else service + '/' + account
+
+
+def save():
     p.write_text(json.dumps(data))
     p.chmod(0o600)
-elif a[0] == 'find-generic-password' and account in data:
-    print(data[account])
+
+
+if a[0] == 'add-generic-password':
+    hexed = arg('-X')
+    data[key] = bytes.fromhex(hexed).decode() if hexed is not None else arg('-w')
+    save()
+elif a[0] == 'find-generic-password' and key in data:
+    print(data[key])
+elif a[0] == 'delete-generic-password' and key in data:
+    del data[key]
+    save()
+elif a[0] in ('find-generic-password', 'delete-generic-password'):
+    sys.stderr.write('security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n')
+    sys.exit(44)
 else:
     sys.exit(1)
