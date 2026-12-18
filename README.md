@@ -187,7 +187,8 @@ zorua import agy-auth       # copy accounts saved by agy-auth (its store is only
 ```
 
 - `zorua` / `zorua ls` list every saved agy account; `●` marks the one agy is signed in to.
-  A sign-in that is not saved shows as `● (unsaved)`. PLAN and usage are `–`.
+  A sign-in that is not saved shows as `● (unsaved)`. `zorua` (ls) reads that sign-in only
+  locally (keychain item, then token file) to find the `●`; it sends no request.
 - `zorua use <agy-account>` changes agy for every shell and every new agy process; restart
   running agy sessions. Before it replaces the sign-in it backs up the current one, gives each
   account back its own `installation_id`, and points `settings.json` at the account's Google
@@ -202,8 +203,17 @@ zorua import agy-auth       # copy accounts saved by agy-auth (its store is only
   local part. It never writes there.
 - Saved copies live in `<config dir>/agy/` (see [Files](#files-and-configuration)); they hold
   the refresh token in plain JSON, 0600 in a 0700 directory.
+- `zorua usage` reads plan and quota the way [agy-auth](https://github.com/fikrilal/agy-auth)
+  does. With no saved account it shows one `agy` row for the current sign-in; saved accounts
+  show `–`. PLAN is Free / Standard / Pro / Ultra (PayGo for a GCP project sign-in); 5H and 7D
+  are the lowest share over all of agy's model groups, and RESET belongs to the 7D window. `-r`
+  shows what is left and `-v` adds each group's 5h / weekly share. An expired access token is
+  refreshed in memory only: Zorua never writes agy's keychain item or file for usage, so `agy`
+  refreshes it again later. A failure (signed out, rejected sign-in, a location Antigravity
+  does not serve, no network) shows a fixed message and a hint in place of the numbers.
 - `--json` lists agy accounts with `"agent": "agy"` and adds a top-level `agy` object
-  (`live`: `saved`, `unsaved`, `none` or `absent`).
+  (`live`: `saved`, `unsaved`, `none` or `absent`; `usage` adds `state`, `plan`, `source` and
+  the current sign-in's `usage`).
 
 ## Usage windows
 
@@ -516,7 +526,7 @@ serves every shell.
 ## Files and configuration
 
 ```text
-~/.zorua/                              the program: zorua_core.py, zorua_providers.py, zorua_statusline.py, zorua_tui.py, zorua_agy.py, zorua.{zsh,bash,fish}
+~/.zorua/                              the program: zorua_core.py, zorua_providers.py, zorua_statusline.py, zorua_tui.py, zorua_agy.py, zorua_agy_usage.py, zorua.{zsh,bash,fish}
 ~/.config/zorua/accounts.tsv           Codex accounts       <name>\t<CODEX_HOME>
 ~/.config/zorua/claude-accounts.tsv    Claude Code accounts <name>\t<CLAUDE_CONFIG_DIR>
 ~/.config/zorua/grok-accounts.tsv      Grok CLI accounts    <name>\t<GROK_HOME>

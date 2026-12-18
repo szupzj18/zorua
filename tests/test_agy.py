@@ -1,7 +1,7 @@
 """Antigravity CLI (agy): saved sign-ins that zorua lists, switches, removes and imports from
 agy-auth. Isolated HOME/config, a fake `security` (tests/fake-security) on PATH with its own
-JSON store, made-up credentials, no network. Nothing here reads the real Keychain, the real
-HOME or a real agy-auth store."""
+JSON store, made-up credentials and a fake urlopen. Nothing here reads the real Keychain, the
+real HOME or a real agy-auth store, and nothing reaches Google."""
 import base64
 import contextlib
 import glob
@@ -13,13 +13,42 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / 'tests' / 'fixtures' / 'agy-auth'
 KEY = 'gemini/antigravity'           # the fake Keychain's key for agy's item
+SECRET = 'agy-token-secret-123'
+sys.path.insert(0, str(ROOT))
+import zorua_agy_usage as zau  # noqa: E402
+
+
+class Resp(io.BytesIO):
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def iso(secs):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + secs))
+
+
+ASSIST = {'currentTier': {'id': 'free-tier'}, 'paidTier': {'id': 'g1-pro-tier'}}
+SUMMARY = {'groups': [
+    {'displayName': 'Gemini', 'buckets': [
+        {'bucketId': 'g5', 'window': '5h', 'remainingFraction': 0.62, 'resetTime': iso(7200)},
+        {'bucketId': 'gw', 'window': 'weekly', 'remainingFraction': 0.81, 'resetTime': iso(3 * 86400)}]},
+    {'displayName': 'Claude', 'buckets': [
+        {'bucketId': 'c5', 'window': '5h', 'remainingFraction': 0.9, 'resetTime': iso(4000)},
+        {'bucketId': 'cw', 'window': 'weekly', 'remainingFraction': 0.55, 'resetTime': iso(5 * 86400)}]}]}
 
 
 def jwt(claims):
@@ -61,15 +90,23 @@ class Base(unittest.TestCase):
         self.kc = self.root / 'keychain.json'
         env = patch.dict(os.environ, {'HOME': str(self.root), 'ZORUA_CONFIG_DIR': str(self.cfg),
                                       'ZORUA_TEST_KEYCHAIN': str(self.kc),
-                                      'PATH': '%s%s%s' % (bin_dir, os.pathsep, os.environ.get('PATH', ''))})
+                                      # no real agy on PATH either: refresh() looks there for its client
+                                      'PATH': str(bin_dir) + os.pathsep + '/usr/bin:/bin'})
         env.start()
         self.addCleanup(env.stop)
         for var in ('ZORUA_FULL_EMAIL', 'ZORUA_COLOR', 'CX_COLOR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME',
                     'ZORUA_AUTO_GROK', 'ZORUA_EVAL_FILE', 'ZORUA_USAGE_MODE', 'ZORUA_CLAUDE_PROVIDER',
                     'ZORUA_CODEX_PROVIDER', 'ZORUA_CLAUDE_MODEL', 'ZORUA_CODEX_MODEL', 'AGY_AUTH_HOME',
-                    'XDG_CONFIG_HOME', 'CX_CONFIG_DIR', 'ZORUA_TEST_KEYCHAIN_FAIL', 'ZORUA_AGY_STORAGE'):
+                    'XDG_CONFIG_HOME', 'CX_CONFIG_DIR', 'ZORUA_TEST_KEYCHAIN_FAIL', 'ZORUA_AGY_STORAGE',
+                    'AGY_AUTH_CLIENT_ID', 'AGY_AUTH_CLIENT_SECRET', 'AGY_AUTH_GCP_CLIENT_ID',
+                    'AGY_AUTH_GCP_CLIENT_SECRET', 'AGY_AUTH_AGY_PATH', 'AGY_AUTH_PROJECT_ID',
+                    'ANTIGRAVITY_PROJECT_ID', 'GEMINI_DEFAULT_PROJECT'):
             os.environ.pop(var, None)
+        # A double that cannot run would let the real /usr/bin/security answer instead.
         self.assertEqual(shutil.which('security'), str(bin_dir / 'security'), 'the real security must not be reachable')
+        self.bin = bin_dir
+        zau._client_cache.clear()
+        self.replies = {':loadCodeAssist': ASSIST, ':retrieveUserQuotaSummary': SUMMARY}
         spec = importlib.util.spec_from_file_location('agy_test_core', ROOT / 'zorua_core.py')
         self.c = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.c)
@@ -116,7 +153,12 @@ class Base(unittest.TestCase):
     def run_cmd(self, *args):
         def urlopen(req, timeout=None):
             self.requests.append(req)
-            raise AssertionError('no network expected')
+            for suffix, body in self.replies.items():
+                if req.full_url.endswith(suffix):
+                    if isinstance(body, Exception):
+                        raise body
+                    return Resp(json.dumps(body).encode())
+            raise AssertionError('unexpected request')
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                 patch.object(self.c.urllib.request, 'urlopen', side_effect=urlopen):
@@ -400,8 +442,9 @@ class Commands(Base):
         agy = [a for a in doc['accounts'] if a['agent'] == 'agy']
         self.assertEqual([(a['name'], a['email'], a['current'], a['home'], a['plan'], a['usage']['windows'])
                           for a in agy], [('dana', 'd***a@example.com', False, None, None, [])])
-        self.assertEqual(doc['agy'], {'live': 'unsaved', 'error': None,
-                                      'unsaved': {'id': self.za.account_id(json.loads(cred('2', 'e'))), 'email': 'e***n@example.com'}})
+        self.assertEqual({k: doc['agy'][k] for k in ('live', 'error', 'unsaved', 'usage')},
+                         {'live': 'unsaved', 'error': None, 'usage': None,
+                          'unsaved': {'id': self.za.account_id(json.loads(cred('2', 'e'))), 'email': 'e***n@example.com'}})
         self.assertIn('erin@example.com', self.ok('ls', '--json', '--full'))
 
     def test_list_accounts_and_load_snapshot_interface(self):
@@ -443,6 +486,107 @@ class Commands(Base):
                 self.assertNotIn('Antigravity', out)
             self.assertNotIn('agy', json.loads(self.ok('ls', '--json')))
         self.assertFalse(self.store.exists())
+
+
+
+class LiveUsage(Base):
+    """No saved agy account: usage reads the current sign-in's quota for one "agy" row
+    (the szupzj18/agy-usage behaviour, kept)."""
+
+    def install(self, signed=True):
+        self.agy_dir.mkdir(parents=True)
+        if signed:
+            self.token.write_text(json.dumps({'auth_method': 'oauth', 'id_token': SECRET, 'token': {'access_token': SECRET}}))
+            self.token.chmod(0o600)
+
+    def arows(self, out):
+        return [l for l in out.splitlines() if l.strip().startswith('agy ')]
+
+    def test_ls_sends_no_request_and_skips_the_usage_reader(self):
+        # ls reads the sign-in locally to mark ● (zorua_agy), but never the usage reader or Google.
+        self.install()
+        with patch.object(zau, 'read_keychain', side_effect=AssertionError('ls must not read the Keychain for usage')):
+            for cmd in (('ls',), ('ls', '-v'), ('ls', '--json')):
+                rc, out = self.run_cmd(*cmd)
+                self.assertEqual(rc, 0)
+                self.assertNotIn(SECRET, out)
+        self.assertEqual(self.requests, [])
+
+    def test_usage_shows_plan_and_the_lowest_windows(self):
+        self.install()
+        rc, out = self.run_cmd('usage')
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r'NAME +PLAN +5H +7D +RESET')
+        # 5h: Gemini has 62% left (38% used); 7d: Claude has 55% left (45% used); reset of that 7d window.
+        self.assertEqual([r.split() for r in self.arows(out)], [['agy', 'Pro', '▓▓▓░░░', '38%', '▓▓▓░░░', '45%', '4d23h']])
+        rc, out = self.run_cmd('usage', '--remaining')
+        self.assertRegex(out, r'NAME +PLAN +5H LEFT +7D LEFT +RESET')
+        self.assertEqual([r.split() for r in self.arows(out)], [['agy', 'Pro', '▓▓▓▓░░', '62%', '▓▓▓▓░░', '55%', '4d23h']])
+        self.assertNotIn(SECRET, out)
+        req = self.requests[0]
+        self.assertEqual(req.full_url, 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist')
+        self.assertEqual(req.get_header('Authorization'), 'Bearer ' + SECRET)
+        self.assertTrue(req.get_header('User-agent').startswith('antigravity/cli/1.4.5 (zorua/'))
+        self.assertEqual(json.loads(self.requests[1].data), {'project': 'default-cli-project'})
+
+    def test_usage_verbose_shows_windows_and_groups(self):
+        self.install()
+        rc, out = self.run_cmd('usage', '-v')
+        self.assertEqual(rc, 0)
+        self.assertIn('~/.gemini/antigravity-cli', out)
+        self.assertRegex(out, r'agy +\(current sign-in\) +Pro')
+        self.assertRegex(out, r'5h +▓+░+ +38% +resets in 1h59m')
+        self.assertRegex(out, r'7d +▓+░+ +45% +resets in 4d23h')
+        self.assertIn('Gemini: 5h 38%  7d 19%', out)
+        self.assertIn('Claude: 5h 10%  7d 45%', out)
+        _, out = self.run_cmd('usage', '-v', '-r')
+        self.assertIn('Gemini: 5h 62% left  7d 81% left', out)
+
+    def test_usage_json(self):
+        self.install()
+        rc, out = self.run_cmd('usage', '--json')
+        self.assertEqual(rc, 0)
+        a = json.loads(out)['agy']
+        self.assertEqual((a['state'], a['plan'], a['source'], a['email']), ('ok', 'Pro', 'file', None))
+        self.assertEqual([(w['window_seconds'], w['used_percent'], w['remaining_percent'], w['group'])
+                          for w in a['usage']['windows']], [(18000, 38, 62, 'Gemini'), (604800, 45, 55, 'Claude')])
+        self.assertEqual([g['name'] for g in a['usage']['groups']], ['Gemini', 'Claude'])
+        self.assertIsNone(a['usage']['error'])
+        self.assertNotIn(SECRET, out)
+        a = json.loads(self.run_cmd('ls', '--json')[1])['agy']
+        self.assertEqual((a['state'], a['usage']), ('ok', None))
+
+    def test_usage_errors_are_fixed_text(self):
+        self.install()
+        import urllib.error
+        self.replies[':loadCodeAssist'] = urllib.error.HTTPError('u', 401, 'no', {}, io.BytesIO(SECRET.encode()))
+        _, out = self.run_cmd('usage')
+        self.assertEqual(self.arows(out)[0].split(), ['agy', '–'] + 'agy sign-in was rejected (sign in again with agy)'.split())
+        _, out = self.run_cmd('usage', '-v')
+        self.assertIn('agy sign-in was rejected (sign in again with agy)', out)
+        self.assertNotIn('%', out.split('Antigravity')[-1])
+        a = json.loads(self.run_cmd('usage', '--json')[1])['agy']['usage']
+        self.assertEqual((a['error'], a['windows']), ('auth', []))
+        self.assertNotIn(SECRET, out)
+
+    def test_usage_prefers_the_keychain(self):
+        self.install(signed=False)
+        c = {'auth_method': 'consumer', 'id_token_email': 'kc.user@example.com',
+             'token': {'access_token': 'from-keychain', 'expiry': iso(3600)}}
+        self.set_keychain(json.dumps(c))
+        if sys.platform != 'darwin':
+            self.skipTest('the Keychain is read on macOS only')
+        _, out = self.run_cmd('usage', '-v')
+        self.assertRegex(out, r'agy +kc\S*@example\.com +Pro')
+        self.assertNotIn('kc.user@example.com', out)                 # masked like every other address
+        self.assertEqual(self.requests[0].get_header('Authorization'), 'Bearer from-keychain')
+        self.assertEqual(json.loads(self.run_cmd('usage', '--json')[1])['agy']['source'], 'keychain')
+
+    def test_usage_signed_out(self):
+        self.install(signed=False)
+        _, out = self.run_cmd('usage')
+        self.assertEqual([r.split() for r in self.arows(out)], [['agy', '–', '(not', 'signed', 'in)']])
+        self.assertEqual(self.requests, [])
 
 
 class Import(Base):
