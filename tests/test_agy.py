@@ -25,6 +25,7 @@ KEY = 'gemini/antigravity'           # the fake Keychain's key for agy's item
 SECRET = 'agy-token-secret-123'
 sys.path.insert(0, str(ROOT))
 import zorua_agy_usage as zau  # noqa: E402
+import zorua_vault as zv  # noqa: E402
 
 
 class Resp(io.BytesIO):
@@ -76,6 +77,11 @@ def tree_hash(d):
     return h.hexdigest()
 
 
+# Saving, switching and importing agy accounts seal credentials: they need `cryptography`
+# (CI installs it; tests/test_vault.py covers what happens without it).
+NEEDS_VAULT = unittest.skipUnless(zv.available(), 'needs the cryptography package')
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -114,6 +120,11 @@ class Base(unittest.TestCase):
         kc = patch.object(self.za, 'KEYCHAIN', True)          # exercise the Keychain path on every OS
         kc.start()
         self.addCleanup(kc.stop)
+        vkc = patch.object(zv, 'KEYCHAIN', True)              # the vault key, too (fake Keychain)
+        vkc.start()
+        self.addCleanup(vkc.stop)
+        zv.reset()                                            # never a key cached from another temp dir
+        self.addCleanup(zv.reset)
         self.c.init_registry()
         self.c.write_tsv(self.c.ACCOUNT_FILE, [])
         self.agy_dir = self.root / '.gemini' / 'antigravity-cli'
@@ -183,6 +194,13 @@ class Base(unittest.TestCase):
     def backups(self, kind):
         return sorted(glob.glob(str(self.store / 'backups' / (kind + '-*.json'))))
 
+    def saved(self, path):
+        """A credential file zorua wrote: sealed by the vault (never plaintext) -> its plaintext."""
+        data = Path(path).read_bytes()
+        self.assertTrue(data.startswith(zv.PREFIX.encode()), 'credentials are stored encrypted')
+        self.assertNotIn(b'SECRET', data)
+        return zv.unseal(data, 'agy-credential').decode()
+
 
 class Format(Base):
     """Credential format, account ids and the Keychain encoding, against agy-auth's own output."""
@@ -197,8 +215,9 @@ class Format(Base):
             self.assertEqual(self.za.email_of(doc), a['email'])
             self.assertEqual(self.za.subject_of(doc), a.get('sub', ''))
 
+    @NEEDS_VAULT
     def test_aes_gcm_matches_the_standard_vector(self):
-        # McGrew & Viega, GCM spec test case 16 (AES-256, 60-byte plaintext, AAD).
+        # McGrew & Viega, GCM spec test case 16 (AES-256, 60-byte plaintext, AAD), through cryptography.
         k = bytes.fromhex('feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308')
         iv = bytes.fromhex('cafebabefacedbaddecaf888')
         aad = bytes.fromhex('feedfacedeadbeeffeedfacedeadbeefabaddad2')
@@ -207,9 +226,10 @@ class Format(Base):
         ct = bytes.fromhex('522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b10'
                            '56828838c5f61e6393ba7a0abcc9f662')
         tag = bytes.fromhex('76fc6ece0f4e1768cddf8853bb2d551b')
-        self.assertEqual(self.za.aes_gcm_decrypt(k, iv, ct + tag, aad), pt)
-        with self.assertRaises(self.za.AgyError):
-            self.za.aes_gcm_decrypt(k, iv, ct + bytes([tag[0] ^ 1]) + tag[1:], aad)
+        self.assertEqual(zv.open_aes_gcm(k, iv, ct + tag, aad), pt)
+        with self.assertRaises(zv.VaultError):
+            zv.open_aes_gcm(k, iv, ct + bytes([tag[0] ^ 1]) + tag[1:], aad)
+        self.assertFalse(hasattr(self.za, 'aes_gcm_decrypt'), 'no hand-written AES left')
 
     def test_go_keyring_encodings_are_read(self):
         raw = cred('1', 'a@example.com')
@@ -263,6 +283,7 @@ class Format(Base):
         self.assertIn('future_field', self.za.parse(raw))
 
 
+@NEEDS_VAULT
 class Commands(Base):
     def test_add_saves_the_sign_in_privately(self):
         raw = cred('1', 'dana@example.com', extra_field={'kept': True})
@@ -272,7 +293,7 @@ class Commands(Base):
         aid = self.za.account_id(json.loads(raw))
         self.assertIn(aid, out)
         snap = self.store / 'accounts' / (aid + '.json')
-        self.assertEqual(snap.read_text(), raw)            # byte for byte, unknown fields included
+        self.assertEqual(self.saved(snap), raw)            # byte for byte, unknown fields included
         for d in (self.store, self.store / 'accounts'):
             self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
         for f in self.store.rglob('*'):
@@ -357,7 +378,7 @@ class Commands(Base):
         self.assertEqual(stat.S_IMODE(self.token.stat().st_mode), 0o600)
         self.assertEqual((self.agy_dir / 'installation_id').read_text(), iid_a)
         self.assertEqual(json.loads(settings.read_text()), {'theme': 'dark'})
-        self.assertEqual([Path(p).read_text() for p in self.backups('active')], [b])   # erin's sign-in, before overwrite
+        self.assertEqual([self.saved(p) for p in self.backups('active')], [b])   # erin's sign-in, before overwrite
         self.assertEqual(self.registry()['active'], self.za.account_id(json.loads(a)))
 
         self.ok('use', 'erin')
@@ -456,7 +477,7 @@ class Commands(Base):
         self.za.backup('active', b'{"n": 6}')
         files = self.backups('active')
         self.assertEqual(len(files), 5)
-        self.assertEqual(sorted(Path(p).read_bytes() for p in files), [b'{"n": %d}' % i for i in range(2, 7)])
+        self.assertEqual(sorted(self.saved(p).encode() for p in files), [b'{"n": %d}' % i for i in range(2, 7)])
         for p in files:
             self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
         self.assertEqual(self.backups('registry'), [])
@@ -485,6 +506,7 @@ SUMMARY_FREE = {'groups': [
         {'bucketId': 'gw', 'window': 'weekly', 'remainingFraction': 0.9, 'resetTime': iso(6 * 86400)}]}]}
 
 
+@NEEDS_VAULT
 class SavedUsage(Base):
     """Saved agy accounts: usage reads each saved copy's plan and quota, read-only, a few at a time
     and within one overall deadline (as agy-auth's usage)."""
@@ -726,6 +748,7 @@ class LiveUsage(Base):
         self.assertEqual(self.requests, [])
 
 
+@NEEDS_VAULT
 class Import(Base):
     def setUp(self):
         super().setUp()
@@ -752,7 +775,7 @@ class Import(Base):
         self.assertEqual(sorted((a['id'], a['name']) for a in reg['accounts']),
                          [('acct_07d8af71da', 'carol-2'), ('acct_4aa6892909', 'alice'), ('acct_adb2d2f7f0', 'work')])
         for a in reg['accounts']:
-            self.assertEqual((self.store / 'accounts' / (a['id'] + '.json')).read_bytes(),
+            self.assertEqual(self.saved(self.store / 'accounts' / (a['id'] + '.json')).encode(),
                              (FIXTURES / 'plain' / (a['id'] + '.json')).read_bytes())
         self.assertEqual((self.store / 'accounts' / 'acct_4aa6892909.installation_id').read_text(),
                          '0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0')

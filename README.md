@@ -59,6 +59,16 @@ $ zorua usage
 Requires zsh 5.3+, bash 3.2+ or fish 3+ (any of them; the macOS defaults are fine),
 `python3` 3.8+, and the agent CLIs you want to use ([Codex CLI](https://developers.openai.com/codex)
 and/or [Claude Code](https://code.claude.com) and/or the Grok CLI, `grok`) on `PATH`.
+Saving agy accounts and storing provider keys outside the macOS Keychain also need the Python
+package [`cryptography`](https://cryptography.io) (see [Secrets zorua keeps](#secrets-zorua-keeps-zorua-vault)):
+
+```shell
+python3 -m pip install --user cryptography
+```
+
+The installer only checks for it and prints that command; it never installs packages or uses
+`sudo`. Without it, switching Codex/Claude/Grok accounts and Keychain-stored providers keep
+working; commands that would have to read or write an encrypted secret stop with that hint.
 
 ```shell
 curl -fsSL https://raw.githubusercontent.com/szupzj18/zorua/main/install.sh | sh
@@ -201,8 +211,10 @@ zorua import agy-auth       # copy accounts saved by agy-auth (its store is only
   `$AGY_AUTH_HOME`, `~/Library/Application Support/agy-auth` (macOS) or `~/.config/agy-auth`,
   keeps agy-auth's account ids, and names each account after its alias, else the email's
   local part. It never writes there.
-- Saved copies live in `<config dir>/agy/` (see [Files](#files-and-configuration)); they hold
-  the refresh token in plain JSON, 0600 in a 0700 directory.
+- Saved copies live in `<config dir>/agy/` (see [Files](#files-and-configuration)), 0600 in a
+  0700 directory. They hold the refresh token, so zorua encrypts them (and the backups of agy's
+  sign-in) with [zorua vault](#secrets-zorua-keeps-zorua-vault); copies an older zorua saved in
+  the clear are still read, and `zorua vault migrate` encrypts them.
 - `zorua usage` reads plan and quota the way [agy-auth](https://github.com/fikrilal/agy-auth)
   does: one row per saved account (from its saved copy, `●` on the current one), plus the
   unsaved sign-in if there is one. With no saved account it shows one `agy` row for the current
@@ -382,14 +394,15 @@ New and rotated provider keys use macOS Keychain (service `zorua`, account = pro
 name). `providers.json` holds `"key_ref": "keychain"`; switching resolves the key
 into a private shell environment (`ZORUA_CODEX_KEY` / `ZORUA_CLAUDE_KEY`). Launching,
 checking and editing also resolve it as needed so rotation takes effect immediately. Other systems, or unavailable Keychain,
-use the existing JSON format with mode 0600. `provider show` reports `key_storage`.
+keep the key in `providers.json` (mode 0600), encrypted with [zorua vault](#secrets-zorua-keeps-zorua-vault)
+(`"key": "zorua-vault:v1:…"`). `provider show` reports `key_storage`.
 Writing to Keychain hands the key to `security` on stdin, never on a command line
 (where any local process could read it with `ps`); keys must be printable ASCII.
 
 ```shell
 zorua provider set-key relay                 # hidden input on a terminal, otherwise stdin; checks the new key
 zorua provider migrate-keys --dry-run        # preview; no Keychain or file writes
-zorua provider migrate-keys                  # explicit migration after upgrading
+zorua provider migrate-keys                  # move every key in providers.json into the Keychain
 ```
 
 Migration first keeps a unique `providers.json.migrate-*.bak` (0600). It leaves
@@ -398,6 +411,41 @@ and can be removed once the migration is verified. Existing keys stay in their
 current storage until explicitly changed or migrated. A locked/missing Keychain
 reference fails with a repair hint. Listing and JSON output never reveal keys,
 including the legacy `provider get --reveal` spelling.
+
+### Secrets zorua keeps (zorua vault)
+
+zorua encrypts the secrets it stores itself: saved agy sign-ins (`agy/accounts/<id>.json`), the
+backups of agy's sign-in (`agy/backups/active-*.json`) and provider keys kept in `providers.json`
+(keys with `"key_ref": "keychain"` stay in the Keychain as before).
+
+- **Format.** Each value is `zorua-vault:v1:` followed by base64 of `nonce (12 bytes) ‖ ciphertext ‖
+  tag (16 bytes)`: AES-256-GCM from the `cryptography` package, a random nonce per value, and the
+  associated data `zorua-vault:v1:<purpose>` (`agy-credential` or `provider-key`), so a value cannot
+  be moved to the other use. A whole agy file is one such value; for a provider only the key field is.
+- **Key.** One random 256-bit key, base64. On macOS it is a Keychain item (service `zorua`, account
+  `zorua-vault.key`), read once per command; it is created on first use and never replaced. Without
+  the Keychain (other systems, or `security` unavailable) it is `<config dir>/vault.key` (0600, in a
+  0700 directory). Lose the key and the encrypted values cannot be opened: sign in to agy and set the
+  provider keys again.
+- **Not encrypted, on purpose.** The homes of Codex, Claude Code and Grok (`auth.json`,
+  `.credentials.json` in `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`) are read, written and
+  refreshed by those CLIs themselves; encrypting them would break the CLIs. agy's own live sign-in
+  (its Keychain item and token file) is agy's, too. `run/<name>.settings.json`, written (0600) when
+  claude starts on a provider, holds that provider's key for Claude Code to read.
+- **Plaintext from older versions** is still read; ordinary commands never rewrite a file only to
+  encrypt it. Encrypt it explicitly:
+
+```shell
+zorua vault                     # where the key is, how many secrets are encrypted / still plaintext
+zorua vault migrate --dry-run   # list what would be encrypted; changes nothing
+zorua vault migrate             # back up, then encrypt in place (atomic writes)
+```
+
+`vault migrate` first copies the originals to `providers.json.migrate-<…>.bak` (0600) and
+`agy/vault-migrate-<UTC time>.bak/` (0700, files 0600). To roll back, copy them back
+(`providers.json.migrate-<…>.bak` → `providers.json`, the files under `agy/vault-migrate-<…>.bak/` →
+`agy/`). The backups hold the old plaintext: delete them once everything works. `zorua doctor`
+reports how many plaintext secrets and backups remain.
 
 ### Many models per provider
 
@@ -473,7 +521,7 @@ are blanked, so a relay's model names do not leak into another provider.
 | `zorua tui [--full]` | Interactive full-screen picker: accounts and providers with usage; Enter switches this shell (same as `zorua use`), `o` = off, `r` = refresh, `q` = quit (see [Interactive picker](#interactive-picker)) |
 | `zorua tag <name> [+tag …] [-tag …]` | View or edit account/provider labels in `tags.json` |
 | `zorua pick --kind codex\|claude [--needs tags] [--avoid tags] [--model ID-or-prefix] [--json] [--full]` | Recommend an eligible account or provider, explain the choice and list alternatives |
-| `zorua doctor [name …] [--json]` | Read-only login, directory/file permissions, Claude proxy, Codex hook trust and provider connectivity checks, with repair hints |
+| `zorua doctor [name …] [--json]` | Read-only login, directory/file permissions, Claude proxy, Codex hook trust and provider connectivity checks, plus (without names) the plaintext secrets zorua still keeps, with repair hints |
 | `zorua setup` | Interactive first-run wizard |
 | `zorua add <name>` | Create a Codex account (new `CODEX_HOME`, sign-in) |
 | `zorua add --claude <name>` | Create a Claude Code account (new `CLAUDE_CONFIG_DIR`, sign-in; seeded from `claude-settings.json` if present) |
@@ -488,7 +536,9 @@ are blanked, so a relay's model names do not leak into another provider.
 | `zorua provider add\|ls\|show\|rm\|import` | Manage third-party Claude Code and Codex providers (see above) |
 | `zorua provider get <name> [--reveal]` / `put <name>` | One provider as JSON (keys always masked, including the legacy `--reveal` flag) / replace it from JSON on stdin; `put` keeps `providers.json.bak`. The web dashboard edits providers through these |
 | `zorua provider set-key <name>` | Rotate a key from hidden input or stdin, then check it |
-| `zorua provider migrate-keys [--dry-run]` | Back up the config (0600), then migrate plaintext keys into Keychain |
+| `zorua provider migrate-keys [--dry-run]` | Back up the config (0600), then move the keys kept in `providers.json` into the Keychain |
+| `zorua vault [--json]` | Where the vault key is; how many of zorua's own secrets are encrypted or still plaintext |
+| `zorua vault migrate [--dry-run]` | Back up, then encrypt the plaintext agy copies and provider keys an older zorua left (see [zorua vault](#secrets-zorua-keeps-zorua-vault)) |
 | `zorua provider check [name …] [--json]` | Is the endpoint reachable and the key accepted? `GET` the model list (free); an Anthropic endpoint without one gets a one-token message request. Prints ok / warn / fail with the HTTP status and latency; an empty balance (HTTP 402, or a quota 429) is a fail. Without a name it checks every provider in parallel and prints one row each; exits 1 if any failed. Never prints the key. The web dashboard's **check** buttons run it |
 | `zorua use <provider>[:<model>]` / `zorua <provider>[:<model>] [args…]` | Switch this shell to a provider (and a model of it) / one-shot run |
 | `zorua model [alias\|-]` | List / pick / clear the model of the active provider (a per-shell pick; `(default)` marks the provider's default) |
@@ -530,7 +580,7 @@ serves every shell.
 ## Files and configuration
 
 ```text
-~/.zorua/                              the program: zorua_core.py, zorua_providers.py, zorua_statusline.py, zorua_tui.py, zorua_agy.py, zorua_agy_usage.py, zorua.{zsh,bash,fish}
+~/.zorua/                              the program: zorua_core.py, zorua_providers.py, zorua_statusline.py, zorua_tui.py, zorua_agy.py, zorua_agy_usage.py, zorua_vault.py, zorua.{zsh,bash,fish}
 ~/.config/zorua/accounts.tsv           Codex accounts       <name>\t<CODEX_HOME>
 ~/.config/zorua/claude-accounts.tsv    Claude Code accounts <name>\t<CLAUDE_CONFIG_DIR>
 ~/.config/zorua/grok-accounts.tsv      Grok CLI accounts    <name>\t<GROK_HOME>
@@ -539,8 +589,9 @@ serves every shell.
 ~/.config/zorua/prefs.json             display preferences (`usage_mode`: used or remaining)
 ~/.config/zorua/usage-cache.json       shared 30-second Codex and Grok usage cache (0600; no tokens)
 ~/.config/zorua/bindings.tsv           directory bindings   <name>\t<path>
-~/.config/zorua/agy/                   saved agy sign-ins: registry.json, accounts/<id>.json (0600), accounts/<id>.installation_id, backups/ (last 5 of each)
-~/.config/zorua/providers.json         Claude Code and Codex providers with Keychain references on macOS (file fallback mode 0600); run/<name>.settings.json is generated
+~/.config/zorua/agy/                   saved agy sign-ins: registry.json, accounts/<id>.json (0600, encrypted), accounts/<id>.installation_id, backups/ (last 5 of each)
+~/.config/zorua/providers.json         Claude Code and Codex providers with Keychain references on macOS (otherwise encrypted keys, mode 0600); run/<name>.settings.json is generated
+~/.config/zorua/vault.key              zorua vault key when the macOS Keychain is not used (0600)
 ~/.codex  ~/.codex-<name>/             Codex homes     (untouched)
 ~/.claude-<name>/                      Claude Code config directories
 ~/.grok-<name>/                        Grok homes (GROK_HOME)

@@ -86,6 +86,9 @@ Uninstall: `curl -fsSL https://raw.githubusercontent.com/szupzj18/zorua/main/uni
     zorua unbind [dir]            remove a binding
     zorua binds                   list bindings
     zorua rm <name> [--purge]     unregister an account (data kept unless --purge or confirmed); for an agy account: delete its saved copy, keep agy's live sign-in
+    zorua vault [status] [--json]  where the vault key is and how many of zorua's own secrets (saved agy sign-ins and their backups, provider keys kept in providers.json) are encrypted or still plaintext
+    zorua vault migrate [--dry-run]
+                               encrypt the plaintext ones an older zorua left: backs up first (providers.json.migrate-*.bak, agy/vault-migrate-<UTC>.bak/, 0600), then rewrites each file atomically; --dry-run only lists. Ordinary commands still read plaintext and never rewrite a file just to encrypt it
     zorua prompt                  print the prompt marker, e.g. [codex:work] or [codex:work:auto]
     zorua version | zorua help
 
@@ -120,7 +123,8 @@ Providers are listed after the accounts, one table per agent (for example "Provi
   - call the core: `python3 ~/.zorua/zorua_core.py <command>` (read-only commands such as `ls`, `usage`, `binds`, `names`, `prompt` work this way; `use`/`off`/`bind` write shell statements to the file named by $ZORUA_EVAL_FILE, which only the wrapper consumes).
 - By default `zorua use` changes only the current shell. Setting `ZORUA_REMEMBER=1` before sourcing the wrapper opts interactive shells into remembering manual selections. Non-interactive tool calls neither restore nor save selections.
 - Providers are applied by the `claude` / `codex` shell functions, which exist only in interactive shells that sourced the wrapper. A tool that spawns `claude` or `codex` itself does not get the provider. For a non-interactive run use the one-shot form `zorua <provider> ...`, or `ZORUA_CLAUDE_PROVIDER=<name> python3 ~/.zorua/zorua_core.py launch claude ...` (`launch codex` with `ZORUA_CODEX_PROVIDER` for Codex).
-- New/rotated provider keys use macOS Keychain (service zorua, account = provider name); providers.json holds key_ref=keychain. Other platforms or unavailable Keychain use a 0600 file. provider show reports key_storage. All command output stays masked, including legacy provider get --reveal. Rotate with provider set-key <name> (hidden input/stdin, then check). Explicit provider migrate-keys [--dry-run] makes a unique 0600 backup before migration; never migrate someone’s real config without authorization.
+- New/rotated provider keys use macOS Keychain (service zorua, account = provider name); providers.json holds key_ref=keychain. Other platforms or unavailable Keychain keep the key in the 0600 providers.json, encrypted (zorua vault). provider show reports key_storage. All command output stays masked, including legacy provider get --reveal. Rotate with provider set-key <name> (hidden input/stdin, then check). Explicit provider migrate-keys [--dry-run] makes a unique 0600 backup before migration; never migrate someone’s real config without authorization.
+- zorua vault: zorua encrypts the secrets it keeps itself (saved agy sign-ins and backups, provider keys stored in providers.json) with AES-256-GCM from the Python package `cryptography` (`python3 -m pip install --user cryptography`). Value format: `zorua-vault:v1:` + base64(nonce 12 bytes || ciphertext || tag 16 bytes), associated data `zorua-vault:v1:<purpose>` (agy-credential or provider-key). Key: macOS Keychain service zorua, account zorua-vault.key; otherwise ~/.config/zorua/vault.key (0600). The homes of Codex, Claude Code and Grok are not encrypted: those CLIs read, write and refresh them directly. Without `cryptography`, account switching and Keychain providers still work; commands that need an encrypted secret print the install hint and exit 1 (never a plaintext fallback). Do not run `zorua vault migrate` on someone's real config without authorization.
 - `zorua tui` is interactive only; an agent should read `python3 ~/.zorua/zorua_core.py ls --json` and switch with `zorua use`.
 - `zorua add`, `zorua login` and `zorua setup` open a browser or wait for input (use `--device-auth` or `--no-login` for headless/non-interactive use). `zorua setup` and `zorua rm` prompts take defaults on EOF, so they will not hang on closed stdin.
 - To list account names non-interactively: `python3 ~/.zorua/zorua_core.py names`.
@@ -133,10 +137,11 @@ Providers are listed after the accounts, one table per agent (for example "Provi
     ~/.config/zorua/grok-accounts.tsv    Grok CLI accounts: <name>\t<GROK_HOME>
     ~/.config/zorua/claude-settings.json  optional template copied to a new Claude account's settings.json (for example proxy env); never overwrites an existing file
     ~/.config/zorua/bindings.tsv   directory bindings:  <name>\t<absolute path>  (longest-prefix match, per tool; accounts and providers)
-    ~/.config/zorua/agy/           saved agy sign-ins: registry.json, accounts/<id>.json and <id>.installation_id (0600, dirs 0700), backups/ (active-*.json and registry-*.json, last 5 of each)
-    ~/.config/zorua/providers.json Claude Code and Codex providers incl. API keys (mode 0600)
+    ~/.config/zorua/agy/           saved agy sign-ins: registry.json, accounts/<id>.json and <id>.installation_id (0600, dirs 0700), backups/ (active-*.json and registry-*.json, last 5 of each); accounts/<id>.json and backups/active-*.json are encrypted (zorua vault)
+    ~/.config/zorua/providers.json Claude Code and Codex providers incl. API keys (mode 0600; a key is a Keychain reference on macOS, otherwise encrypted)
     ~/.config/zorua/providers.json.bak   the previous providers.json, written by `provider put` (mode 0600)
-    ~/.config/zorua/run/<name>.settings.json   generated per launch for Claude providers (mode 0600)
+    ~/.config/zorua/run/<name>.settings.json   generated per launch for Claude providers (mode 0600; holds the key in the clear for Claude Code)
+    ~/.config/zorua/vault.key      the zorua vault key when the macOS Keychain is not used (mode 0600)
     ~/.codex, ~/.codex-<name>/            per-account Codex homes (auth.json, sessions, config)
     ~/.zorua/                      installed program and wrappers
 

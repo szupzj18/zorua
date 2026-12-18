@@ -343,7 +343,7 @@ zorua rm u2 --purge >/dev/null
 
 # portable + self-healing relay command, legacy format, remove --all
 INST="$HOME/.zoruainst"; mkdir -p "$INST"
-cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_agy_usage.py" "$ROOT/zorua_statusline.py" "$INST/"
+cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_agy_usage.py" "$ROOT/zorua_vault.py" "$ROOT/zorua_statusline.py" "$INST/"
 zorua add --claude u3 >/dev/null
 U3="$HOME/.claude-u3"
 printf '{"statusLine":{"type":"command","command":"cat >/dev/null; echo orig-line"}}' > "$U3/settings.json"
@@ -367,7 +367,7 @@ rm -rf "$INST"
 
 # uninstall.sh: note without --purge, restore with --purge
 INST="$HOME/.zorua"; mkdir -p "$INST"
-cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_agy_usage.py" "$ROOT/zorua_statusline.py" "$INST/"
+cp "$ROOT/zorua_core.py" "$ROOT/zorua_providers.py" "$ROOT/zorua_agy.py" "$ROOT/zorua_agy_usage.py" "$ROOT/zorua_vault.py" "$ROOT/zorua_statusline.py" "$INST/"
 zorua add --claude u4 >/dev/null
 U4="$HOME/.claude-u4"
 printf '{"statusLine":{"type":"command","command":"echo keep-me"}}' > "$U4/settings.json"
@@ -435,6 +435,8 @@ fails zorua provider add bad --base-url https://x.example.com --key k --model no
 [ "$(stat -c %a "$XDG_CONFIG_HOME/zorua/providers.json" 2>/dev/null || stat -f %Lp "$XDG_CONFIG_HOME/zorua/providers.json")" = 600 ] || die "providers.json must be 0600"
 out="$(zorua provider ls)$(zorua provider show glm)$(zorua)"
 not_contains "$out" "sk-glm-secret-123456" "keys are masked in ls/show/list"
+not_contains "$(cat "$XDG_CONFIG_HOME/zorua/providers.json")" "sk-glm-secret" "provider keys are stored encrypted (no test Keychain: zorua vault)"
+contains "$(zorua vault)" "provider keys: 2 encrypted" "zorua vault counts the encrypted keys"
 contains "$out" "api.example.com" "provider endpoint shown"
 zorua use glm >/dev/null
 [ "$ZORUA_CLAUDE_PROVIDER" = glm ] || die "use glm did not set ZORUA_CLAUDE_PROVIDER"

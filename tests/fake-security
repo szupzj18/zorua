@@ -44,7 +44,10 @@ def save():
     p.chmod(0o600)
 
 
-if a[0] == 'add-generic-password':
+if a[0] == 'add-generic-password' and key in data and '-U' not in a:
+    sys.stderr.write('security: SecKeychainItemCreateFromContent: The specified item already exists in the keychain.\n')
+    sys.exit(45)
+elif a[0] == 'add-generic-password':
     hexed = arg('-X')
     data[key] = bytes.fromhex(hexed).decode() if hexed is not None else arg('-w')
     save()

@@ -295,6 +295,8 @@ fails zorua provider add bad --base-url https://x.example.com --key k --model no
 [[ $(stat -c %a "$XDG_CONFIG_HOME/zorua/providers.json" 2>/dev/null || stat -f %Lp "$XDG_CONFIG_HOME/zorua/providers.json") == 600 ]] || die "providers.json must be 0600"
 out="$(zorua provider ls)$(zorua provider show glm)$(zorua)"
 not_contains "$out" "sk-glm-secret-123456" "keys are masked in ls/show/list"
+not_contains "$(<$XDG_CONFIG_HOME/zorua/providers.json)" "sk-glm-secret" "provider keys are stored encrypted (no test Keychain: zorua vault)"
+contains "$(zorua vault)" "provider keys: 2 encrypted" "zorua vault counts the encrypted keys"
 contains "$out" "api.example.com" "provider endpoint shown"
 zorua use glm >/dev/null
 [[ $ZORUA_CLAUDE_PROVIDER == glm ]] || die "use glm did not set ZORUA_CLAUDE_PROVIDER"

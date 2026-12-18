@@ -31,6 +31,7 @@ from datetime import date
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # sibling module, also under python3 -I
 import zorua_providers as zp  # noqa: E402
 import zorua_agy as za  # noqa: E402
+import zorua_vault as zv  # noqa: E402
 
 VERSION = "0.7.1"
 HOME = os.path.expanduser("~")
@@ -49,7 +50,7 @@ USAGE_MODES = ("used", "remaining")
 SHELL = os.environ.get("ZORUA_SHELL", "zsh")
 RESERVED = {"doctor", "tag", "pick", "tui", "provider", "launch", "model", "ls", "list", "status", "usage", "setup", "use", "login", "off", "reset",
             "unset", "help", "add", "rm", "bind", "unbind", "binds", "version",
-            "prompt", "apply", "names", "hook", "import", "-h", "--help", "-v", "--version"}
+            "prompt", "apply", "names", "hook", "import", "vault", "-h", "--help", "-v", "--version"}
 
 
 # --------------------------------------------------------------------------
@@ -1858,16 +1859,135 @@ def cmd_doctor(args):
             if warn:
                 checks.append({"check": "model", "status": "warn", "detail": warn, "fix": "zorua provider models %s default <alias>" % n})
             reports.append({"name": n, "agent": zp.agent(providers[n]), "checks": checks})
+    vault = None if names else doctor_vault()
     if "--json" in args:
-        print(json.dumps({"accounts": reports}, ensure_ascii=False, indent=2))
+        doc = {"accounts": reports}
+        if vault:
+            doc["vault"] = vault
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
     else:
-        for report in reports:
+        for report in reports + ([{"name": "vault", "agent": "zorua's own secrets", "checks": vault["checks"]}] if vault else []):
             print("[%s] (%s)" % (report["name"], report["agent"]))
             for c in report["checks"]:
                 print("  %s %s: %s" % ("✓" if c["status"] == "ok" else "✗", c["check"], c["detail"]))
                 if c["fix"]:
                     print("    fix: " + c["fix"])
-    return 1 if any(c["status"] == "fail" for r in reports for c in r["checks"]) else 0
+    checks = [c for r in reports for c in r["checks"]] + (vault["checks"] if vault else [])
+    return 1 if any(c["status"] == "fail" for c in checks) else 0
+
+
+# --------------------------------------------------------------------------
+# zorua vault: the secrets zorua keeps itself (agy sign-ins, provider API keys)
+# --------------------------------------------------------------------------
+def vault_report():
+    """Where zorua's own secrets stand. Reads files only: no Keychain, no key, no decryption."""
+    provs = zp.load(CONFIG_DIR)
+    plain_agy = za.plaintext_files()
+    return {
+        "cryptography": zv.available(),
+        "providers": {
+            "plaintext": sorted(n for n, p in provs.items() if zp.plaintext_key(p)),
+            "encrypted": sorted(n for n, p in provs.items() if p.get("key_ref") != "keychain" and zv.is_sealed(zp.secret(p))),
+            "keychain": sorted(n for n, p in provs.items() if p.get("key_ref") == "keychain"),
+        },
+        "agy": {
+            "plaintext": plain_agy,
+            "encrypted": [f for f in za.credential_files() if f not in plain_agy and zv.is_sealed(za._read_bytes(f) or b"")],
+        },
+        "plaintext_backups": zp.plaintext_backups(CONFIG_DIR) + za.migration_backups(),
+    }
+
+
+def doctor_vault():
+    r = vault_report()
+    plain = len(r["providers"]["plaintext"]) + len(r["agy"]["plaintext"])
+    sealed = len(r["providers"]["encrypted"]) + len(r["agy"]["encrypted"])
+    checks = []
+    if r["cryptography"]:
+        checks.append({"check": "cryptography", "status": "ok", "detail": "installed", "fix": ""})
+    else:
+        checks.append({"check": "cryptography", "status": "fail" if sealed else "warn",
+                       "detail": "missing; %s" % ("%d encrypted secret(s) cannot be read" % sealed if sealed else
+                                                  "needed to save agy accounts and provider keys outside the Keychain"),
+                       "fix": zv.INSTALL_HINT})
+    if plain:
+        checks.append({"check": "plaintext", "status": "warn",
+                       "detail": "%d provider key(s) and %d agy credential file(s) are not encrypted"
+                                 % (len(r["providers"]["plaintext"]), len(r["agy"]["plaintext"])),
+                       "fix": "zorua vault migrate --dry-run, then zorua vault migrate"})
+    else:
+        checks.append({"check": "plaintext", "status": "ok", "detail": "no plaintext secrets in zorua's own files", "fix": ""})
+    if r["plaintext_backups"]:
+        checks.append({"check": "backups", "status": "warn",
+                       "detail": "%d backup(s) still hold plaintext secrets" % len(r["plaintext_backups"]),
+                       "fix": "once everything works, delete the backups zorua vault lists"})
+    r["checks"] = checks
+    return r
+
+
+def _vault_plural(n, word):
+    return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
+def vault_status(as_json):
+    r = vault_report()
+    r["key"] = zv.key_location()
+    if as_json:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+        return 0
+    print("cryptography: %s" % ("installed" if r["cryptography"] else "missing (install it with: %s)" % zv.INSTALL_HINT))
+    print("vault key:    %s" % r["key"])
+    pv, agy = r["providers"], r["agy"]
+    print("provider keys: %d encrypted, %d in the macOS Keychain, %d plaintext%s"
+          % (len(pv["encrypted"]), len(pv["keychain"]), len(pv["plaintext"]),
+             " (%s)" % " ".join(pv["plaintext"]) if pv["plaintext"] else ""))
+    print("agy accounts and backups: %d encrypted, %d plaintext" % (len(agy["encrypted"]), len(agy["plaintext"])))
+    for path in r["plaintext_backups"]:
+        print("plaintext backup (delete once everything works): %s" % path)
+    if pv["plaintext"] or agy["plaintext"]:
+        print("next: zorua vault migrate --dry-run, then zorua vault migrate")
+    return 0
+
+
+def vault_migrate(dry):
+    """Seal every plaintext secret zorua keeps (provider keys in providers.json, agy credential files).
+    Backs each store up first (0600); writes are atomic; nothing else changes."""
+    names, _ = zp.seal_keys(CONFIG_DIR, dry=True)
+    files, _ = za.seal_plaintext(dry_run=True)
+    if not names and not files:
+        print("nothing to encrypt: zorua keeps no plaintext secrets")
+        return 0
+    verb = "would encrypt" if dry else "encrypted"
+    if not dry:
+        zv.require()                         # before any backup or write
+        names, pbak = zp.seal_keys(CONFIG_DIR)
+        files, abak = za.seal_plaintext()
+    for n in names:
+        print("%s provider key: %s" % (verb, n))
+    for f in files:
+        print("%s agy file: %s" % (verb, f))
+    if dry:
+        print("dry run: nothing changed. Run zorua vault migrate to encrypt %s and %s"
+              % (_vault_plural(len(names), "provider key"), _vault_plural(len(files), "agy file")))
+        if not zv.available():
+            print("note: the real run needs cryptography (%s)" % zv.INSTALL_HINT)
+        return 0
+    for path in (pbak, abak):
+        if path:
+            print("backup (plaintext, 0600): %s" % path)
+    print("vault key: %s" % zv.key_location())
+    print("check that zorua works (zorua doctor, zorua usage, a provider launch), then delete the backups")
+    return 0
+
+
+def cmd_vault(args):
+    sub, rest = (args[0], args[1:]) if args and not args[0].startswith("-") else ("status", args)
+    if sub == "status" and set(rest) <= {"--json"}:
+        return vault_status("--json" in rest)
+    if sub == "migrate" and rest in ([], ["--dry-run"]):
+        return vault_migrate(bool(rest))
+    err("usage: zorua vault [status] [--json] | zorua vault migrate [--dry-run]")
+    return 1
 
 
 def claude_override_warning(home):
@@ -3163,7 +3283,8 @@ HELP = """  zorua                         list accounts, emails, plan and subscr
   zorua tag <name> [+tag ...] [-tag ...]  view/edit account or provider labels
   zorua pick --kind codex|claude [--needs tags] [--avoid tags] [--model ID-or-prefix] [--json]
                                 recommend by remaining 7d then 5h quota; shared emails use one pool
-  zorua doctor [name ...] [--json]  read-only login, permissions, proxy, hooks and provider checks
+  zorua doctor [name ...] [--json]  read-only login, permissions, proxy, hooks and provider checks;
+                                without names it also counts plaintext secrets (see zorua vault)
   zorua tui [--full]            full-screen list of accounts and providers with usage; Enter switches
                                 this shell to the highlighted one, o = off, r = refresh, q = quit
   ZORUA_REMEMBER=1              opt in to restoring manual picks in new interactive shells
@@ -3191,7 +3312,12 @@ HELP = """  zorua                         list accounts, emails, plan and subscr
                                 add a third-party Codex endpoint
   zorua provider set-key <name> rotate a key (hidden input or stdin), then check the endpoint
   zorua provider migrate-keys [--dry-run]
-                                back up providers.json (0600), then move plaintext keys to Keychain
+                                back up providers.json (0600), then move its keys to the Keychain
+  zorua vault [--json]          where zorua's own secrets stand: vault key, encrypted / plaintext
+                                provider keys and agy accounts, backups that still hold plaintext
+  zorua vault migrate [--dry-run]
+                                encrypt plaintext provider keys and agy accounts (AES-256-GCM, needs
+                                the Python package cryptography); backs the originals up first (0600)
   zorua provider ls|show|rm     list / show (keys masked) / remove providers
   zorua provider models <name> [add <model-id> [alias] | rm <alias> | fetch]
                                 a provider can hold many models; fetch asks its endpoint for the list
@@ -3297,6 +3423,8 @@ def cmd_setup(st):
 def main(argv):
     if argv[:1] == ["doctor"]:
         return cmd_doctor(argv[1:])
+    if argv[:1] == ["vault"]:
+        return cmd_vault(argv[1:])
     init_registry()
     st = State()
     sub = argv[0] if argv else "ls"

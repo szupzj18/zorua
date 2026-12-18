@@ -10,9 +10,11 @@ Storage, all private (directories 0700, files 0600, every write via temp file + 
 
     $ZORUA_CONFIG_DIR/agy/            (default ~/.config/zorua/agy)
       registry.json                   agy-auth's registry format plus a zorua "name" per account
-      accounts/<id>.json              the saved credential, byte for byte (unknown fields kept)
+      accounts/<id>.json              the saved credential, byte for byte (unknown fields kept),
+                                      sealed by zorua_vault (older plaintext copies still read)
       accounts/<id>.installation_id   the agy installation id restored with that account
-      backups/active-*.json           the live credential before each overwrite or delete (keep 5)
+      backups/active-*.json           the live credential before each overwrite or delete (keep 5),
+                                      sealed like the snapshots
       backups/registry-*.json         registry.json before each change (keep 5)
 
 Interface for other modules (e.g. usage):
@@ -23,14 +25,13 @@ Interface for other modules (e.g. usage):
     load_snapshot(account_id) -> dict the saved credential JSON of that account (id or zorua name)
 
 Credentials are never printed or logged; errors name files and accounts, never contents.
-Standard library only.
+Standard library plus zorua_vault (which needs `cryptography` only to seal or open a credential).
 """
 
 import base64
 import datetime
 import glob
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -39,6 +40,8 @@ import sys
 import tempfile
 import time
 import uuid
+
+import zorua_vault as zv
 
 SERVICE = "gemini"
 KEYCHAIN_ACCOUNT = "antigravity"
@@ -49,7 +52,8 @@ SECURITY_LINE_MAX = 4000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9+/=:_.-]+$")
 _BACKUP_RE = re.compile(r"^(active|registry)-\d{8}T\d{6}\.\d{9}Z(-\d+)?\.json$")
-ENCRYPTED_PREFIX = "agy-auth-encrypted:v1:"
+ENCRYPTED_PREFIX = "agy-auth-encrypted:v1:"     # agy-auth's own snapshots (import only)
+VAULT_PURPOSE = "agy-credential"
 
 # None = decide by platform (macOS only); tests set True/False.
 KEYCHAIN = None
@@ -142,6 +146,31 @@ def _read_bytes(path):
             return f.read()
     except FileNotFoundError:
         return None
+
+
+def require_vault():
+    """Fail before any change when saved credentials cannot be sealed (no `cryptography`)."""
+    if not zv.available():
+        raise AgyError(zv.MISSING)
+
+
+def seal(raw):
+    """A credential as it is stored on disk (zorua-vault value); never falls back to plaintext."""
+    try:
+        return zv.seal(raw, VAULT_PURPOSE)
+    except zv.VaultError as e:
+        raise AgyError(str(e))
+
+
+def read_saved(path):
+    """A saved credential (snapshot or backup) as text: sealed or older plaintext. None when missing."""
+    data = _read_bytes(path)
+    if data is None:
+        return None
+    try:
+        return zv.reveal(data, VAULT_PURPOSE).decode("utf-8", "replace")
+    except zv.VaultError as e:
+        raise AgyError(str(e))
 
 
 # ---------------------------------------------------------------- credential format
@@ -426,6 +455,7 @@ def write_live(raw):
 
 def delete_live():
     """Sign agy out (Keychain item + file), backing up the current credential first."""
+    require_vault()
     _backup_live_except(None)
     if keychain_available():
         keychain_delete()
@@ -438,13 +468,20 @@ def delete_live():
 # ---------------------------------------------------------------- backups
 
 def backup(kind, data):
-    """Save `data` as backups/<kind>-<UTC time>.json unless an identical one exists; keep 5 per kind."""
+    """Save `data` as backups/<kind>-<UTC time>.json unless an identical one exists; keep 5 per kind.
+    "active" backups hold a credential, so they are sealed; "registry" ones hold no secret."""
     d = os.path.join(store_dir(), "backups")
     _mkdir_private(d)
     mine = sorted((p for p in glob.glob(os.path.join(d, kind + "-*.json")) if _BACKUP_RE.match(os.path.basename(p))), reverse=True)
     for p in mine:
-        if _read_bytes(p) == data:
+        try:
+            same = (read_saved(p).encode() if kind == "active" else _read_bytes(p)) == data
+        except (AgyError, AttributeError):
+            same = False        # unreadable (other key, deleted meanwhile): keep a fresh copy
+        if same:
             return None
+    if kind == "active":
+        data = seal(data).encode()
     now = datetime.datetime.now(datetime.timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%S") + ".%09dZ" % (now.microsecond * 1000 + time.time_ns() % 1000)
     path = os.path.join(d, "%s-%s.json" % (kind, stamp))
@@ -460,6 +497,56 @@ def backup(kind, data):
         except OSError:
             pass
     return path
+
+
+# ---------------------------------------------------------------- vault migration
+
+def credential_files():
+    """Every file in the store that holds a credential: snapshots, then "active" backups."""
+    snaps = sorted(p for p in glob.glob(os.path.join(store_dir(), "accounts", "*.json"))
+                   if _ID_RE.match(os.path.basename(p)[:-len(".json")]))
+    backs = sorted(p for p in glob.glob(os.path.join(store_dir(), "backups", "active-*.json"))
+                   if _BACKUP_RE.match(os.path.basename(p)))
+    return snaps + backs
+
+
+def plaintext_files():
+    """Credential files still in the clear (written before zorua sealed them)."""
+    out = []
+    for p in credential_files():
+        data = _read_bytes(p)
+        if data and data.strip() and not zv.is_sealed(data):
+            out.append(p)
+    return out
+
+
+def migration_backups():
+    """Folders `seal_plaintext` left behind (they hold plaintext until the user deletes them)."""
+    return sorted(glob.glob(os.path.join(store_dir(), "vault-migrate-*.bak")))
+
+
+def seal_plaintext(dry_run=False):
+    """`zorua vault migrate`: seal every plaintext credential file in place. Copies the originals
+    to agy/vault-migrate-<UTC time>.bak/ (0700/0600) first; each file is rewritten atomically.
+    -> (paths, backup folder or None)"""
+    paths = plaintext_files()
+    if dry_run or not paths:
+        return paths, None
+    require_vault()
+    plain = {p: _read_bytes(p) for p in paths}
+    sealed = {p: seal(data) for p, data in plain.items()}       # fails before any write
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    root = os.path.join(store_dir(), "vault-migrate-%s.bak" % stamp)
+    n = 1
+    while os.path.exists(root):
+        root = os.path.join(store_dir(), "vault-migrate-%s-%d.bak" % (stamp, n))
+        n += 1
+    _mkdir_private(root)
+    for p, data in plain.items():
+        write_atomic(os.path.join(root, os.path.relpath(p, store_dir())), data)
+    for p in paths:
+        write_atomic(p, sealed[p])
+    return paths, root
 
 
 # ---------------------------------------------------------------- registry
@@ -609,7 +696,7 @@ def _upsert(reg, raw, doc, name=None, now=None):
     a.setdefault("added_at", now)
     if name:
         a["name"] = name
-    write_atomic(snapshot_path(a["id"]), raw)
+    write_atomic(snapshot_path(a["id"]), seal(raw))
     return a, created
 
 
@@ -759,14 +846,15 @@ def load_snapshot(account_id):
     a = find(reg, account_id)
     if a is None:
         raise AgyError("unknown agy account '%s'" % account_id)
-    data = _read_bytes(snapshot_path(a["id"]))
-    if data is None:
+    raw = read_saved(snapshot_path(a["id"]))
+    if raw is None:
         raise AgyError("saved credential missing for agy account %s" % (a.get("name") or a["id"]))
-    return parse(data)
+    return parse(raw)
 
 
 def save_current(name):
     """Save agy's current sign-in under `name` (zorua add --agy). Returns (account, created, warnings)."""
+    require_vault()
     warnings = []
     live = read_live(warnings)
     if live is None:
@@ -791,14 +879,14 @@ def save_current(name):
 
 def switch(query):
     """Make a saved account agy's sign-in (agy-auth switchAccount). Returns (account, notes)."""
+    require_vault()
     reg = load_registry()
     a = find(reg, query)
     if a is None:
         raise AgyError("unknown agy account '%s'" % query)
-    data = _read_bytes(snapshot_path(a["id"]))
-    if data is None:
+    raw = read_saved(snapshot_path(a["id"]))
+    if raw is None:
         raise AgyError("saved credential missing for agy account %s; save it again with zorua add --agy" % a.get("name"))
-    raw = data.decode("utf-8", "replace")
     doc = parse(raw)
     notes = []
     if is_expired(doc):
@@ -912,13 +1000,16 @@ def _read_snapshot(src, aid):
         raise AgyError("encrypted snapshot or key is malformed")
     if len(key) != 32 or len(blob) < 12 + 16:
         raise AgyError("encrypted snapshot or key is malformed")
-    return aes_gcm_decrypt(key, blob[:12], blob[12:], ENCRYPTED_PREFIX.encode()).decode("utf-8", "replace")
+    try:
+        return zv.open_aes_gcm(key, blob[:12], blob[12:], ENCRYPTED_PREFIX.encode()).decode("utf-8", "replace")
+    except zv.VaultError as e:
+        raise AgyError(str(e))
 
 
 def _newer(doc, aid):
     """Whether `doc` should replace the saved snapshot of `aid` (missing, unreadable or older)."""
-    data = _read_bytes(snapshot_path(aid))
     try:
+        data = read_saved(snapshot_path(aid))
         mine = parse(data) if data is not None else None
     except AgyError:
         mine = None
@@ -932,6 +1023,8 @@ def import_agy_auth(src, taken, dry_run=False):
     """Copy agy-auth's saved accounts into zorua. `src` is only read.
     `taken`: names used by other zorua accounts. Returns [(status, name, account dict, reason)]
     with status "added", "updated" or "skipped"."""
+    if not dry_run:
+        require_vault()
     try:
         sreg = json.loads(_read_bytes(os.path.join(src, "registry.json")) or b"{}")
     except ValueError:
@@ -987,7 +1080,7 @@ def import_agy_auth(src, taken, dry_run=False):
             reason = ""
         if not dry_run:
             if not reason:
-                write_atomic(snapshot_path(aid), raw)
+                write_atomic(snapshot_path(aid), seal(raw))
             iid = _read_iid(os.path.join(src, "accounts", aid + ".installation_id"))
             if iid and not _read_iid(installation_path(aid)) and _owner_of(iid) in (None, aid):
                 write_atomic(installation_path(aid), iid)
@@ -995,111 +1088,3 @@ def import_agy_auth(src, taken, dry_run=False):
     if not dry_run and any(r[0] != "skipped" for r in results):
         save_registry(reg)
     return results
-
-
-# ---------------------------------------------------------------- AES-256-GCM (decrypt only)
-# agy-auth can encrypt its snapshots (AES-256-GCM); zorua imports them without third-party
-# packages, so this is a small FIPS-197 / SP 800-38D implementation. Slow, but snapshots are KBs.
-
-def _xt(a):
-    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
-
-
-def _gf_mul8(a, b):
-    p = 0
-    while b:
-        if b & 1:
-            p ^= a
-        a, b = _xt(a), b >> 1
-    return p
-
-
-def _sbox():
-    """S(x) = affine(x^-1) in GF(2^8)."""
-    s = []
-    for x in range(256):
-        inv, base, e = 1, x, 254  # x^254 == x^-1 (and 0 -> 0)
-        while e:
-            if e & 1:
-                inv = _gf_mul8(inv, base)
-            base, e = _gf_mul8(base, base), e >> 1
-        rot = lambda v, n: ((v << n) | (v >> (8 - n))) & 0xFF
-        s.append(inv ^ rot(inv, 1) ^ rot(inv, 2) ^ rot(inv, 3) ^ rot(inv, 4) ^ 0x63)
-    return s
-
-
-_SBOX = []  # built on first use: importing zorua stays cheap
-
-
-def _expand_key(key):
-    if not _SBOX:
-        _SBOX.extend(_sbox())
-    nk = len(key) // 4
-    rounds = nk + 6
-    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
-    rcon = 1
-    for i in range(nk, 4 * (rounds + 1)):
-        t = list(w[i - 1])
-        if i % nk == 0:
-            t = [_SBOX[b] for b in t[1:] + t[:1]]
-            t[0] ^= rcon
-            rcon = _xt(rcon)
-        elif nk > 6 and i % nk == 4:
-            t = [_SBOX[b] for b in t]
-        w.append([a ^ b for a, b in zip(w[i - nk], t)])
-    return [sum(w[4 * r:4 * r + 4], []) for r in range(rounds + 1)]
-
-
-def _aes_block(rk, block):
-    s = [b ^ k for b, k in zip(block, rk[0])]
-    for r in range(1, len(rk)):
-        s = [_SBOX[b] for b in s]
-        s = [s[(i + 4 * (i % 4)) % 16] for i in range(16)]  # ShiftRows (column-major state)
-        if r != len(rk) - 1:
-            m = []
-            for c in range(4):
-                a = s[4 * c:4 * c + 4]
-                t = a[0] ^ a[1] ^ a[2] ^ a[3]
-                m += [a[j] ^ t ^ _xt(a[j] ^ a[(j + 1) % 4]) for j in range(4)]
-            s = m
-        s = [b ^ k for b, k in zip(s, rk[r])]
-    return bytes(s)
-
-
-def _gmul(x, y):
-    R = 0xE1 << 120
-    z = 0
-    for i in range(127, -1, -1):
-        if (y >> i) & 1:
-            z ^= x
-        x = (x >> 1) ^ R if x & 1 else x >> 1
-    return z
-
-
-def _ghash(h, aad, ct):
-    def blocks(b):
-        b = b + b"\0" * (-len(b) % 16)
-        return [int.from_bytes(b[i:i + 16], "big") for i in range(0, len(b), 16)]
-    y = 0
-    for blk in blocks(aad) + blocks(ct) + [((len(aad) * 8) << 64) | (len(ct) * 8)]:
-        y = _gmul(y ^ blk, h)
-    return y
-
-
-def aes_gcm_decrypt(key, nonce, sealed, aad=b""):
-    """Open AES-GCM `sealed` = ciphertext || 16-byte tag (96-bit nonce). Raises AgyError on a bad tag."""
-    if len(key) not in (16, 24, 32) or len(nonce) != 12 or len(sealed) < 16:
-        raise AgyError("bad AES-GCM input")
-    rk = _expand_key(key)
-    ct, tag = sealed[:-16], sealed[-16:]
-    h = int.from_bytes(_aes_block(rk, bytes(16)), "big")
-    j0 = nonce + b"\0\0\0\1"
-    s = _ghash(h, aad, ct) ^ int.from_bytes(_aes_block(rk, j0), "big")
-    if not hmac.compare_digest(s.to_bytes(16, "big"), tag):
-        raise AgyError("encrypted snapshot failed authentication (wrong encryption.key?)")
-    out = bytearray()
-    for i in range(0, len(ct), 16):
-        ctr = nonce + (2 + i // 16).to_bytes(4, "big")
-        ks = _aes_block(rk, ctr)
-        out += bytes(a ^ b for a, b in zip(ct[i:i + 16], ks))
-    return bytes(out)
