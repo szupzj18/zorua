@@ -289,6 +289,14 @@ class Migrate(VaultBase):
         self.assertIn('provider keys: 2 encrypted, 1 in the macOS Keychain, 0 plaintext', status)
         self.assertIn('agy accounts and backups: 3 encrypted, 0 plaintext', status)
         self.assertEqual(status.count('plaintext backup (delete once everything works)'), 2)
+        # A copy made by hand counts too; one without a plaintext key, or not named as a backup, does not.
+        extra = {'.bak-20261024-local': pbak.read_text(), '.bak-sealed': raw, '.copy': pbak.read_text()}
+        for suffix, text in extra.items():
+            (self.cfg / ('providers.json' + suffix)).write_text(text)
+        self.assertEqual(sorted(os.path.basename(p) for p in self.doctor()['plaintext_backups']),
+                         sorted([pbak.name, 'providers.json.bak-20261024-local', abak.name]))
+        for suffix in extra:
+            (self.cfg / ('providers.json' + suffix)).unlink()
         self.assertIn('nothing to encrypt', self.ok('vault', 'migrate'))
         self.assertEqual(len(list(self.cfg.glob('providers.json.migrate-*.bak'))), 1, 'a no-op run makes no backup')
 

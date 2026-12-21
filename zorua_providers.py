@@ -256,10 +256,12 @@ def seal_keys(cfg, dry=False):
 
 
 def plaintext_backups(cfg):
-    """Backups next to the provider file (*.bak, *.migrate-*.bak) that still hold a key in the clear."""
+    """Backups next to the provider file that still hold a key in the clear: <file>.bak,
+    <file>.migrate-*.bak and hand-made copies such as <file>.bak-<date>."""
     base = os.path.basename(_file(cfg))
     try:
-        names = sorted(n for n in os.listdir(cfg) if n.startswith(base + ".") and n.endswith(".bak"))
+        names = sorted(n for n in os.listdir(cfg) if n.startswith(base + ".") and ".bak" in n[len(base):]
+                       and os.path.isfile(os.path.join(cfg, n)))
     except OSError:
         return []
     out = []
