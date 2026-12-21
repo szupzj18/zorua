@@ -14,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import zorua_providers as zp
+import zorua_vault as zv
 
 
 class ProviderKeys(unittest.TestCase):
@@ -37,6 +38,8 @@ class ProviderKeys(unittest.TestCase):
         self.platform = patch.object(sys, 'platform', 'darwin')
         self.platform.start()
         self.addCleanup(self.platform.stop)
+        zv.reset()                      # the vault key is cached per run: never carry one across temp dirs
+        self.addCleanup(zv.reset)
         self.key = 'dummy-provider-credential-123456789'
         self.claude = {'env': zp.build_env('https://relay.example', self.key, models=['default=m'])}
         self.codex = zp.build_codex('https://relay.example', self.key, 'm')
@@ -78,15 +81,19 @@ class ProviderKeys(unittest.TestCase):
                     zp.store_key('relay', self.codex, key)
             self.assertNotIn(key, str(cm.exception))
 
-    def test_unavailable_and_linux_fallback_are_private(self):
+    @unittest.skipUnless(zv.available(), 'needs cryptography')
+    def test_unavailable_and_linux_fallback_are_sealed_and_private(self):
         for target, val in [('platform', 'linux'), ('platform', 'darwin')]:
             with patch.object(sys, target, val), patch.dict(os.environ, {'ZORUA_TEST_KEYCHAIN_FAIL': '1'}):
+                zv.reset()
                 p = zp.store_key('relay', self.claude, self.key)
-                self.assertEqual(zp.secret(p), self.key)
+                self.assertTrue(zp.secret(p).startswith(zv.PREFIX))
+                self.assertEqual(zp.secret(zp.resolve_key('relay', p)), self.key)
                 self.assertNotIn('key_ref', p)
                 zp.save(str(self.cfg), {'relay': p})
+                self.assertNotIn(self.key, (self.cfg / 'providers.json').read_text())
                 self.assertEqual((self.cfg / 'providers.json').stat().st_mode & 0o777, 0o600)
-                self.assertIn('providers.json', zp.key_storage(p))
+                self.assertIn('encrypted', zp.key_storage(p))
 
     def test_existing_public_temp_file_cannot_keep_bad_permissions(self):
         (self.cfg / 'providers.json.tmp').write_text('old')

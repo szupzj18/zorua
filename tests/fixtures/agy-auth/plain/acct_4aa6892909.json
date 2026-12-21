@@ -1,0 +1,1 @@
+{"token":{"access_token":"ya29.fake-alice","token_type":"Bearer","refresh_token":"1//fake-refresh-alice","expiry":"2030-01-01T00:00:00Z"},"auth_method":"consumer","id_token":"eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMTExMTExMTExMTExMTExMTExMTEiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIn0.sig","future_field":{"x":1}}

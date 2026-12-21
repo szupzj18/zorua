@@ -1,0 +1,38 @@
+{
+  "version": 2,
+  "active": "acct_4aa6892909",
+  "config": {
+    "snapshot_encryption": "aes-gcm-v1"
+  },
+  "accounts": [
+    {
+      "id": "acct_4aa6892909",
+      "email": "alice@example.com",
+      "sub": "111111111111111111111",
+      "alias": "alice",
+      "auth_method": "consumer",
+      "fingerprint": "3e12af024ad0e966",
+      "added_at": "2026-12-18T07:23:44.09507Z",
+      "last_used_at": "2026-12-18T07:23:44.09507Z"
+    },
+    {
+      "id": "acct_adb2d2f7f0",
+      "email": "bob@example.com",
+      "alias": "work",
+      "fingerprint": "a71f201a0c7903c1",
+      "added_at": "2026-12-18T07:23:44.216922Z",
+      "last_used_at": "2026-12-18T07:23:44.216922Z"
+    },
+    {
+      "id": "acct_07d8af71da",
+      "email": "carol@example.com",
+      "sub": "333",
+      "auth_method": "gcp",
+      "project_id": "My-Proj",
+      "region": "us",
+      "fingerprint": "1724ad2a3d666446",
+      "added_at": "2026-12-18T07:23:44.235843Z",
+      "last_used_at": "2026-12-18T07:23:44.235843Z"
+    }
+  ]
+}

@@ -11,7 +11,11 @@ never shows up in `ps`.
 Codex: a provider is a [model_providers.*] table plus a model, handed to `codex -c ...`
 overrides; the key travels in the ZORUA_CODEX_KEY environment variable (env_key), never argv.
 
-Stdlib only; no knowledge of the shell wrappers. Functions take the config
+Where a key lives: on macOS the Keychain (service "zorua", key_ref "keychain"); otherwise in
+providers.json, sealed by zorua_vault ("zorua-vault:v1:..."). Keys older versions stored in
+the clear are still read; `zorua vault migrate` seals them.
+
+Stdlib plus zorua_vault; no knowledge of the shell wrappers. Functions take the config
 directory explicitly so zorua_core.py stays the only owner of its location.
 """
 import json
@@ -25,6 +29,8 @@ import copy
 import time
 import urllib.error
 import urllib.request
+
+import zorua_vault as zv
 
 # Roles accepted by `--model ROLE=ID`.
 MODEL_VARS = {
@@ -89,8 +95,28 @@ def secret(p):
     return p.get("key", "")
 
 
+VAULT_PURPOSE = "provider-key"
+
+
 def key_storage(p):
-    return "macOS Keychain (service zorua)" if p.get("key_ref") == "keychain" else "providers.json (0600)"
+    if p.get("key_ref") == "keychain":
+        return "macOS Keychain (service zorua)"
+    if zv.is_sealed(secret(p)):
+        return "providers.json, encrypted (zorua vault)"
+    return "providers.json (0600, plaintext; zorua vault migrate encrypts it)"
+
+
+def plaintext_key(p):
+    """Whether providers.json holds this provider's key in the clear (written by an older version)."""
+    k = secret(p)
+    return bool(k) and p.get("key_ref") != "keychain" and not zv.is_sealed(k)
+
+
+def _set_secret(p, value):
+    if agent(p) == "claude":
+        p["env"][key_var(p["env"]) or p.get("key_var") or "ANTHROPIC_AUTH_TOKEN"] = value
+    else:
+        p["key"] = value
 
 
 def _security(args, stdin=None):
@@ -148,12 +174,13 @@ def store_key(name, p, key, require_keychain=False):
     else:
         if require_keychain:
             raise RuntimeError("macOS Keychain unavailable; original file kept")
+        sealed = zv.seal(key, VAULT_PURPOSE)    # VaultError (no cryptography): nothing is stored
         out.pop("key_ref", None)
         out.pop("key_var", None)
         if agent(out) == "claude":
-            out["env"][var] = key
+            out["env"][var] = sealed
         else:
-            out["key"] = key
+            out["key"] = sealed
     return out
 
 
@@ -162,6 +189,8 @@ def resolve_key(name, p):
     A missing/locked reference fails closed, rather than launching with an empty key."""
     out = copy.deepcopy(p)
     if out.get("key_ref") != "keychain":
+        if zv.is_sealed(secret(out)):
+            _set_secret(out, zv.unseal(secret(out), VAULT_PURPOSE).decode("utf-8"))
         return out
     # The key comes back on stdout (a pipe); nothing secret is in this argv.
     r = _security(["find-generic-password", "-s", "zorua", "-a", name, "-w"] + _keychain()) if sys.platform == "darwin" else None
@@ -179,26 +208,72 @@ def check_stored(name, p):
     try:
         return check(resolve_key(name, p))
     except RuntimeError as e:
-        return {"status": "fail", "http": None, "ms": 0, "via": "Keychain", "detail": str(e)}
+        via = "Keychain" if p.get("key_ref") == "keychain" else "zorua vault"
+        return {"status": "fail", "http": None, "ms": 0, "via": via, "detail": str(e)}
 
 
-def migrate_keys(cfg, dry=False):
-    """Explicit, backed-up migration; never invoked automatically."""
-    provs = load(cfg)
-    names = [n for n, p in provs.items() if secret(p) and p.get("key_ref") != "keychain"]
-    if dry or not names:
-        return names
-    # Unique backups survive reruns and subsequent provider put operations.
+def migrate_backup(cfg):
+    """Copy providers.json to a unique providers.json.migrate-*.bak (0600) -> its path.
+    Unique backups survive reruns and subsequent provider put operations."""
     with open(_file(cfg)) as f:
         original = f.read()
     fd, path = tempfile.mkstemp(prefix="providers.json.migrate-", suffix=".bak", dir=cfg)
     with os.fdopen(fd, "w") as f:
         os.fchmod(f.fileno(), 0o600)
         f.write(original)
+    return path
+
+
+def migrate_keys(cfg, dry=False):
+    """Move every key kept in providers.json (plaintext or sealed) to the macOS Keychain.
+    Explicit, backed-up migration; never invoked automatically."""
+    provs = load(cfg)
+    names = [n for n, p in provs.items() if secret(p) and p.get("key_ref") != "keychain"]
+    if dry or not names:
+        return names
+    keys = {n: resolve_key(n, provs[n]) for n in names}      # open sealed keys before changing anything
+    migrate_backup(cfg)
     for name in names:
-        provs[name] = store_key(name, provs[name], secret(provs[name]), require_keychain=True)
+        provs[name] = store_key(name, provs[name], secret(keys[name]), require_keychain=True)
     save(cfg, provs)
     return names
+
+
+def seal_keys(cfg, dry=False):
+    """`zorua vault migrate`: seal every plaintext key in providers.json in place (Keychain
+    references and sealed keys are left alone). Backs the file up first. -> (names, backup path)"""
+    provs = load(cfg)
+    names = [n for n, p in provs.items() if plaintext_key(p)]
+    if dry or not names:
+        return names, None
+    zv.require()
+    sealed = {n: zv.seal(secret(provs[n]), VAULT_PURPOSE) for n in names}   # fails before any write
+    path = migrate_backup(cfg)
+    for n in names:
+        _set_secret(provs[n], sealed[n])
+    save(cfg, provs)
+    return names, path
+
+
+def plaintext_backups(cfg):
+    """Backups next to the provider file that still hold a key in the clear: <file>.bak,
+    <file>.migrate-*.bak and hand-made copies such as <file>.bak-<date>."""
+    base = os.path.basename(_file(cfg))
+    try:
+        names = sorted(n for n in os.listdir(cfg) if n.startswith(base + ".") and ".bak" in n[len(base):]
+                       and os.path.isfile(os.path.join(cfg, n)))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        try:
+            with open(os.path.join(cfg, n)) as f:
+                provs = json.load(f).get("providers", {})
+            if any(plaintext_key(p) for p in provs.values() if isinstance(p, dict)):
+                out.append(os.path.join(cfg, n))
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            continue
+    return out
 
 
 def model_summary(p):

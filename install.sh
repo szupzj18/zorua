@@ -19,9 +19,10 @@ REPO_OWNER="szupzj18"
 REPO_NAME="zorua"
 BRANCH="${ZORUA_REF:-main}"      # branch, tag (e.g. v0.7.1) or commit to install from
 INSTALL_DIR="${ZORUA_HOME:-${CX_HOME:-$HOME/.zorua}}"
-FILES="zorua_core.py zorua_providers.py zorua_statusline.py zorua_tui.py zorua.zsh zorua.bash zorua.fish"
-# Not in older releases (zorua_tui.py came after v0.7.1): a pinned ZORUA_REF installs without them.
-OPTIONAL_FILES="zorua_tui.py"
+FILES="zorua_core.py zorua_providers.py zorua_statusline.py zorua_tui.py zorua_agy.py zorua_agy_usage.py zorua_vault.py zorua.zsh zorua.bash zorua.fish"
+# Not in older releases (zorua_tui.py, zorua_agy.py, zorua_agy_usage.py and zorua_vault.py came after v0.7.1): a pinned
+# ZORUA_REF installs without them, and those releases do not import them.
+OPTIONAL_FILES="zorua_tui.py zorua_agy.py zorua_agy_usage.py zorua_vault.py"
 MARK_BEGIN="# >>> zorua >>>"
 MARK_END="# <<< zorua <<<"
 # Zorua used to be called codex-switch; clean up what the old installer left behind.
@@ -40,6 +41,15 @@ else
   say "warning: python3 not found. Zorua needs Python 3.8+ — install it, then open a new shell." >&2
 fi
 
+# --- cryptography (zorua vault: encrypts saved agy accounts and provider API keys) ---
+# Not installed for you: pip may need a choice of interpreter or a virtualenv, and Zorua never uses sudo.
+# Without it, switching Codex/Claude/Grok accounts still works; commands that read or write an
+# encrypted secret stop with the same install hint.
+if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import cryptography' >/dev/null 2>&1; then
+  say "warning: the Python package 'cryptography' is missing; zorua needs it for agy accounts and provider API keys." >&2
+  say "  install it with: python3 -m pip install --user cryptography" >&2
+fi
+
 # --- copy files --------------------------------------------------------------
 mkdir -p "$INSTALL_DIR"
 script_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || script_dir=""
@@ -53,7 +63,7 @@ else
     if ! curl -fsSL "$url" -o "$INSTALL_DIR/$f.part"; then
       rm -f "$INSTALL_DIR/$f.part"
       case " $OPTIONAL_FILES " in
-        *" $f "*) say "skipped $f (not in $BRANCH; 'zorua tui' needs a newer release)"; continue ;;
+        *" $f "*) say "skipped $f (not in $BRANCH; that release does not use it)"; continue ;;
       esac
       say "download failed (private repo? clone it and run 'sh install.sh')" >&2
       exit 1
