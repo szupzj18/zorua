@@ -273,7 +273,9 @@ zorua add --agy erin >/dev/null || die "add --agy erin"
 out=$(zorua use dana) || die "zorua use dana"
 contains "$out" "agy (all shells) -> account: dana" "use switches agy"
 contains "$(<$agytok)" "dana@example.com" "use writes the token file"
-contains "$(<$ZORUA_TEST_KEYCHAIN)" "go-keyring-base64:" "use writes the Keychain item"
+if [[ $(uname) == Darwin ]]; then  # the agy Keychain item exists only on macOS; Linux uses the file
+  contains "$(<$ZORUA_TEST_KEYCHAIN)" "go-keyring-base64:" "use writes the Keychain item"
+fi
 contains "$(zorua ls)" " ● dana" "ls marks the switched agy account"
 contains "$(zorua usage)" "● dana  –     network error (check the network or proxy)" "agy usage reads each saved account"
 contains "$(zorua rm erin)" "removed agy account: erin" "rm deletes a saved agy account"

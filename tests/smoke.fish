@@ -157,7 +157,9 @@ contains_str (zorua ls | string collect) "● (unsaved)" "a new agy sign-in is m
 zorua add --agy erin >/dev/null; or die "add --agy erin"
 contains_str (zorua use dana | string collect) "agy (all shells) -> account: dana" "use switches agy"
 contains_str (cat $agytok | string collect) "dana@example.com" "use writes the token file"
-contains_str (cat $ZORUA_TEST_KEYCHAIN | string collect) "go-keyring-base64:" "use writes the Keychain item"
+if test (uname) = Darwin  # the agy Keychain item exists only on macOS; Linux uses the file
+    contains_str (cat $ZORUA_TEST_KEYCHAIN | string collect) "go-keyring-base64:" "use writes the Keychain item"
+end
 contains_str (zorua usage | string collect) "● dana  –     network error (check the network or proxy)" "agy usage reads each saved account"
 contains_str (zorua rm erin | string collect) "removed agy account: erin" "rm deletes a saved agy account"
 string match -q -- "*erin*" (zorua ls | string collect); and die "erin is gone from ls"

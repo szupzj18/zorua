@@ -204,6 +204,7 @@ class Storage(VaultBase):
         self.assertEqual(self.token.read_text(), b)
         self.assertEqual(snap.read_text(), b, 'ordinary commands never rewrite a file they only read')
 
+    @patch.object(sys, 'platform', 'darwin')    # provider keys use the Keychain only on macOS
     def test_provider_keys_outside_the_keychain_are_sealed(self):
         with patch.dict(os.environ, {'ZORUA_TEST_KEYCHAIN_FAIL': '1'}):
             p = zp.store_key('cx', zp.build_codex('https://relay.example', PROVIDER_KEY, 'm'), PROVIDER_KEY)
@@ -368,6 +369,7 @@ class MissingCryptography(VaultBase):
         self.assertMissing(rc, out)
         self.assertEqual((self.cfg / 'providers.json').read_bytes(), before)
 
+    @patch.object(sys, 'platform', 'darwin')    # provider keys use the Keychain only on macOS
     def test_keychain_provider_keys_and_other_accounts_still_work(self):
         p = zp.store_key('cx', zp.build_codex('https://relay.example', PROVIDER_KEY, 'm'), PROVIDER_KEY)
         self.assertEqual(p['key_ref'], 'keychain')
