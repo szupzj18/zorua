@@ -5,12 +5,18 @@ internal/agy). The endpoints, request bodies, User-Agent, plan labels and error 
 `zorua usage` and `agy-auth` agree on what an account has left.
 
 agy_usage(cred, timeout) is the whole interface for one credential: it takes agy's credential JSON
-(as a dict), asks Google, and returns a dict. It writes no file and never touches the Keychain. When
+(as a dict), asks Google, and returns a dict. It writes none of agy's files and never touches the
+Keychain itself (a unified credential is handed to agy in a throwaway HOME, see below). When
 the access token has expired it is refreshed in memory and the new credential is returned in
 `refreshed_credential`; saving it is up to the caller (zorua does not).
 
 read_live_credential() reads the current agy sign-in the way agy does (Keychain service `gemini`,
-account `antigravity`, then ~/.gemini/antigravity-cli/antigravity-oauth-token). It only reads.
+account `antigravity-unified` or `antigravity`, then ~/.gemini/antigravity-cli/antigravity-oauth-token).
+It only reads.
+
+A credential marked `"unified": true` (newer agy on macOS) is not sent to Google directly: like
+agy-auth, its quota comes from `agy login --status` and `agy usage --json`, run with the credential
+in a throwaway HOME so the live sign-in is not switched.
 
 Nothing here prints or logs a token, a client secret or a response body: errors are short codes
 with fixed messages.
@@ -26,9 +32,11 @@ import math
 import os
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +48,9 @@ FALLBACK_PROJECT = "default-cli-project"
 DEFAULT_TIMEOUT = 15.0                 # agy-auth's quota HTTP client timeout
 MAX_BODY = 1 << 20                     # response bodies are read up to 1 MiB, as in agy-auth
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "gemini", "antigravity"
+UNIFIED_ACCOUNT = "antigravity-unified"
+NATIVE_TIMEOUT = 20.0                  # each agy command for a unified credential (agy-auth native.go)
+NATIVE_WAIT = 2.0                      # after killing a timed-out agy, wait this long for its output
 WINDOW_SECONDS = {"5h": 5 * 3600, "weekly": 7 * 86400}
 CLIENT = "zorua"                       # zorua_core sets "zorua/<version>"
 
@@ -216,21 +227,43 @@ def _keyring_value(out):
     return out
 
 
+def unified_override():
+    """ZORUA_AGY_UNIFIED, else agy-auth's AGY_AUTH_UNIFIED: "1" / "0" / "" (see zorua_agy.unified_override)."""
+    for var in ("ZORUA_AGY_UNIFIED", "AGY_AUTH_UNIFIED"):
+        v = os.environ.get(var, "").strip()
+        if v in ("0", "1"):
+            return v
+    return ""
+
+
+def _find_keychain(account):
+    """-> ("ok", text) / ("missing", None) / ("error", None) for one Keychain account."""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "error", None
+    if r.returncode != 0:
+        missing = r.returncode == 44 or b"could not be found" in (r.stderr or b"")
+        return ("missing" if missing else "error"), None
+    try:
+        return "ok", _keyring_value(r.stdout.decode("utf-8").rstrip("\n"))
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        return "ok", None
+
+
 def read_keychain():
-    """agy's Keychain item, or None. macOS only, through `security` on PATH (tests put a double there)."""
+    """agy's Keychain item, or None. macOS only, through `security` on PATH (tests put a double there).
+    The antigravity-unified item is used unless it is definitely missing (agy-auth selectKeyringUser)."""
     if sys.platform != "darwin":
         return None
-    try:
-        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode != 0:
-        return None
-    try:
-        return _keyring_value(r.stdout.decode("utf-8").rstrip("\n"))
-    except (ValueError, binascii.Error, UnicodeDecodeError):
-        return None
+    o = unified_override()
+    accounts = [UNIFIED_ACCOUNT] if o == "1" else [KEYCHAIN_ACCOUNT] if o == "0" else [UNIFIED_ACCOUNT, KEYCHAIN_ACCOUNT]
+    for account in accounts:
+        state, value = _find_keychain(account)
+        if state != "missing":
+            return value
+    return None
 
 
 def read_live_credential():
@@ -643,6 +676,167 @@ def _summarize(summary, now):
     return lowest["5h"], lowest["weekly"], groups
 
 
+# ---------------------------------------------------------------------------------------------
+# Unified credentials: ask agy itself (internal/usage/native.go)
+# ---------------------------------------------------------------------------------------------
+
+# Variables that would point agy at the real home, project or account, or change its output.
+_NATIVE_STRIP = frozenset((
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "AGY_CLI_DISABLE_AUTO_UPDATE", "FORCE_COLOR", "CLICOLOR_FORCE", "NO_COLOR", "ANTIGRAVITY_PROJECT_ID",
+    "GEMINI_DEFAULT_PROJECT", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GEMINI_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS", "AGY_AUTH_UNIFIED", "ZORUA_AGY_UNIFIED"))
+
+
+def is_unified(cred):
+    return isinstance(cred, dict) and cred.get("unified") is True
+
+
+def native_env(home):
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _NATIVE_STRIP}
+    env.update({
+        "HOME": home, "USERPROFILE": home,
+        "APPDATA": os.path.join(home, "AppData", "Roaming"), "LOCALAPPDATA": os.path.join(home, "AppData", "Local"),
+        "XDG_CONFIG_HOME": os.path.join(home, ".config"), "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+        "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+        "XDG_STATE_HOME": os.path.join(home, ".local", "state"), "XDG_RUNTIME_DIR": "",
+        # A socket that does not exist: an empty value makes D-Bus fall back to the user's session bus.
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + os.path.join(home, "disabled-dbus"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "1", "NO_COLOR": "1"})
+    return env
+
+
+def _run_native(binary, home, *args):
+    """stdout of one agy command in the throwaway home. Raises AgyError timeout / unavailable /
+    invalid_response; stderr is dropped (it may echo account details)."""
+    try:
+        p = subprocess.Popen([binary] + list(args), cwd=home, env=native_env(home), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError):
+        raise AgyError("unavailable")
+    try:
+        out, _ = p.communicate(timeout=NATIVE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)          # agy and anything it started
+        except OSError:
+            p.kill()
+        try:
+            p.communicate(timeout=NATIVE_WAIT)
+        except subprocess.TimeoutExpired:
+            pass
+        raise AgyError("timeout")
+    if len(out) > MAX_BODY:
+        raise AgyError("invalid_response")
+    if p.returncode != 0:
+        raise AgyError("unavailable")
+    return out.decode("utf-8", "replace")
+
+
+def native_identity_matches(output, email):
+    """agy login --status names the credential's account: a line "Signed in as <email> ..."."""
+    email = email.strip()
+    if not email:
+        return False
+    for line in output.split("\n"):
+        line = line.strip()
+        if not line.startswith("Signed in as"):
+            continue
+        rest = line[len("Signed in as"):]
+        if not rest or rest[0] not in " \t" or not rest.split():
+            continue
+        if rest.split()[0].strip("<>.,;:)").lower() == email.lower():
+            return True
+    return False
+
+
+def parse_native(payload):
+    """agy usage --json -> a quota summary in the shape retrieveUserQuotaSummary returns."""
+    try:
+        doc = json.loads(payload)
+    except ValueError:
+        raise AgyError("invalid_response")
+    if not isinstance(doc, dict):
+        raise AgyError("invalid_response")
+    command = doc.get("command") if isinstance(doc.get("command"), dict) else {}
+    if doc.get("status") != "SUCCESS" or command.get("name") != "usage":
+        raise AgyError("unavailable")
+    data = command.get("data") if isinstance(command.get("data"), dict) else {}
+    groups = []
+    for g in data.get("groups") or []:
+        if not isinstance(g, dict):
+            continue
+        buckets = []
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            w = _bucket_window(b.get("window"), b.get("id"))
+            if not isinstance(frac, (int, float)) or isinstance(frac, bool) or not w:
+                continue
+            buckets.append({"bucketId": _s(b.get("id")), "displayName": _s(b.get("name")),
+                            "description": _s(b.get("description")), "window": w,
+                            "remainingFraction": frac, "resetTime": _s(b.get("reset_time"))})
+        if buckets:
+            groups.append({"displayName": _s(g.get("name")), "description": _s(g.get("description")),
+                           "buckets": buckets})
+    if not groups:
+        raise AgyError("unavailable")
+    return {"description": _s(data.get("description")), "groups": groups}
+
+
+def native_plan(cred):
+    """nativeSnapshot's plan: the credential's own tier, PayGo for a free GCP project account."""
+    tier = _s(cred.get("user_tier"))
+    plan = _TIERS.get(tier.lower()) or _s(cred.get("tier_display_name"))
+    if plan.startswith("Google AI "):
+        plan = plan[len("Google AI "):]
+    plan = plan or tier
+    if is_gcp(cred) and _s(cred.get("project_id")) and (not plan or plan.lower() == "free"):
+        plan = "PayGo"
+    return plan or None
+
+
+def native_summary(cred):
+    """Quota for a unified credential from agy itself, with the credential in a throwaway HOME
+    (removed afterwards). Raises AgyError."""
+    email = email_of(cred)
+    if not email:
+        raise AgyError("missing_auth")
+    found = shutil.which(os.environ.get("AGY_AUTH_AGY_PATH", "").strip() or "agy")
+    if not found:
+        raise AgyError("unavailable")
+    binary = os.path.abspath(found)
+    try:
+        home = tempfile.mkdtemp(prefix="zorua-agy-quota-")       # 0700
+    except OSError:
+        raise AgyError("unavailable")
+    try:
+        cli = os.path.join(home, ".gemini", "antigravity-cli")
+        try:
+            os.makedirs(cli, 0o700)
+            _write_private(os.path.join(cli, "antigravity-oauth-token"), json.dumps(cred, indent=2) + "\n")
+            project, auth = _s(cred.get("project_id")), _s(cred.get("auth_method")).lower()
+            if auth == "gcp" or project:                         # zorua_agy.sync_settings, from empty
+                _write_private(os.path.join(cli, "settings.json"), json.dumps(
+                    {"gcp": {"project": project, "location": _s(cred.get("region")).lower() or "global"}},
+                    indent=2) + "\n")
+        except OSError:
+            raise AgyError("unavailable")
+        if not native_identity_matches(_run_native(binary, home, "login", "--status"), email):
+            raise AgyError("auth")
+        return parse_native(_run_native(binary, home, "usage", "--json"))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _write_private(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
 def agy_usage(cred, timeout=DEFAULT_TIMEOUT, now=None):
     """One agy credential -> its plan and quota. Never raises for a network or credential problem.
 
@@ -668,6 +862,12 @@ def agy_usage(cred, timeout=DEFAULT_TIMEOUT, now=None):
     try:
         if not isinstance(cred, dict) or not _token(cred):
             raise AgyError("missing_auth")
+        if is_unified(cred):
+            out["plan"] = native_plan(cred)
+            summary = native_summary(cred)
+            out["five_hour"], out["weekly"], out["groups"] = _summarize(summary, now)
+            out["description"] = summary["description"]
+            return out
         access = _s(_token(cred).get("access_token"))
         if not access or expired(cred, now):
             new = refresh(cred, timeout, now)

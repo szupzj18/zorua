@@ -182,7 +182,9 @@ Good to know when using Grok accounts:
 ### Antigravity CLI (`agy`): one global sign-in, saved and switched
 
 `agy` has one sign-in per OS user, not per shell: it keeps it in the system keychain (macOS:
-item `gemini` / `antigravity`) and in `~/.gemini/antigravity-cli/antigravity-oauth-token`,
+item `gemini` / `antigravity`, or `gemini` / `antigravity-unified` once a newer agy has created
+it; `ZORUA_AGY_UNIFIED=1|0` or agy-auth's `AGY_AUTH_UNIFIED` forces one or the other) and in
+`~/.gemini/antigravity-cli/antigravity-oauth-token`,
 and has no variable that moves its home. So Zorua saves copies of that sign-in and switches
 it globally, the way [agy-auth](https://github.com/fikrilal/agy-auth) does:
 
@@ -226,6 +228,9 @@ zorua import agy-auth       # copy accounts saved by agy-auth (its store is only
   usage, Zorua never writes a saved copy, agy's keychain item or its file for usage, so `agy`
   refreshes it again later. A failure (signed out, rejected sign-in, a location Antigravity
   does not serve, no network) shows a fixed message and a hint in place of the numbers.
+  A unified sign-in (`"unified": true`) is read as agy-auth does: Zorua runs `agy login
+  --status` and `agy usage --json` in a throwaway home holding only that copy, checks agy is
+  signed in as the account's email, and deletes the home afterwards.
 - `--json` lists agy accounts with `"agent": "agy"` (with `usage`: their `plan` and `usage`
   windows, groups and error) and adds a top-level `agy` object (`live`: `saved`, `unsaved`,
   `none` or `absent`; with no saved account `usage` adds `state`, `plan`, `source` and the

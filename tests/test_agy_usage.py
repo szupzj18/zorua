@@ -78,7 +78,7 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
         for var in ('ZORUA_TEST_KEYCHAIN', 'AGY_AUTH_CLIENT_ID', 'AGY_AUTH_CLIENT_SECRET', 'AGY_AUTH_GCP_CLIENT_ID',
                     'AGY_AUTH_GCP_CLIENT_SECRET', 'AGY_AUTH_AGY_PATH', 'AGY_AUTH_PROJECT_ID',
-                    'ANTIGRAVITY_PROJECT_ID', 'GEMINI_DEFAULT_PROJECT'):
+                    'ANTIGRAVITY_PROJECT_ID', 'GEMINI_DEFAULT_PROJECT', 'ZORUA_AGY_UNIFIED', 'AGY_AUTH_UNIFIED'):
             os.environ.pop(var, None)
         self.assertEqual(shutil.which('security'), str(self.bin / 'security'))
         zau._client_cache.clear()
@@ -394,6 +394,146 @@ class Times(unittest.TestCase):
         self.assertEqual(zau.parse_time(stamp.replace('T', ' ') + ' -0130 PST'), base + 5400)
         for bad in ('', 'tomorrow', stamp, stamp + 'X', None, 5):
             self.assertIsNone(zau.parse_time(bad), bad)
+
+
+NATIVE = {'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'description': 'Antigravity quota', 'groups': [
+    {'name': 'Gemini', 'description': 'Gemini models', 'buckets': [
+        {'id': 'gemini-5h', 'name': 'Gemini 5h', 'window': '5h', 'remaining_fraction': 0.7, 'reset_time': iso(3600)},
+        {'id': 'gemini-weekly', 'name': 'Gemini week', 'window': 'weekly', 'remaining_fraction': 0.9,
+         'reset_time': iso(86400)},
+        {'id': 'gemini-other', 'window': 'daily', 'remaining_fraction': 0.1},       # no 5h/weekly window
+        {'id': 'gemini-none', 'window': '5h'}]},                                    # no fraction
+    {'name': 'Claude', 'buckets': [
+        {'id': 'claude-five-hour', 'window': '', 'remaining_fraction': 0.4, 'reset_time': iso(1800)},
+        {'id': 'claude-weekly', 'window': 'week', 'remaining_fraction': 0.95, 'reset_time': iso(5 * 86400)}]},
+    {'name': 'Empty', 'buckets': [{'id': 'x', 'window': 'daily', 'remaining_fraction': 0.5}]}]}}}
+
+
+class Unified(Base):
+    """A credential marked "unified" (newer agy on macOS): agy itself is asked, with the credential
+    in a throwaway HOME, as agy-auth's internal/usage/native.go does. Nothing goes to Google."""
+
+    def setUp(self):
+        Base.setUp(self)
+        shutil.copy(ROOT / 'tests/fake-agy', self.bin / 'agy')
+        (self.bin / 'agy').chmod(0o755)
+        self.log = self.root / 'agy.log'
+        self.payload = self.root / 'usage.json'
+        self.payload.write_text(json.dumps(NATIVE))
+        os.environ.update(FAKE_AGY_LOG=str(self.log), FAKE_AGY_USAGE=str(self.payload),
+                          GOOGLE_CLOUD_PROJECT='real-project', NO_COLOR='0', AGY_AUTH_UNIFIED='1')
+        self.addCleanup(lambda: [os.environ.pop(v, None) for v in (
+            'FAKE_AGY_LOG', 'FAKE_AGY_USAGE', 'FAKE_AGY_EMAIL', 'FAKE_AGY_SLEEP', 'GOOGLE_CLOUD_PROJECT', 'NO_COLOR')])
+        self.tmpdir = self.root / 'tmp'
+        self.tmpdir.mkdir()
+        t = patch.object(tempfile, 'tempdir', str(self.tmpdir))
+        t.start()
+        self.addCleanup(t.stop)
+
+    def calls(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def unified(self, **extra):
+        return cred(expiry=-3600, unified=True, id_token_email='u@example.com', user_tier='g1-ultra-tier', **extra)
+
+    def test_quota_from_agy_in_a_private_home(self):
+        c = self.unified(kept={'field': 1})
+        out = self.usage(c)
+        self.assertIsNone(out['error'], out)
+        self.assertEqual(self.requests, [], 'no request to Google, not even a token refresh')
+        self.assertIsNone(out['refreshed_credential'])
+        self.assertEqual(out['plan'], 'Ultra')
+        self.assertEqual(out['description'], 'Antigravity quota')
+        self.assertEqual((out['five_hour']['remaining_percent'], out['five_hour']['group']), (40, 'Claude'))
+        self.assertEqual((out['weekly']['remaining_percent'], out['weekly']['group']), (90, 'Gemini'))
+        self.assertEqual(out['five_hour']['resets_at'], NOW + 1800)
+        self.assertEqual([g['name'] for g in out['groups']], ['Gemini', 'Claude'])
+        self.assertEqual([b['id'] for b in out['groups'][0]['buckets']], ['gemini-5h', 'gemini-weekly'])
+        self.assertEqual([b['window'] for b in out['groups'][1]['buckets']], ['5h', 'weekly'])
+        self.assertEqual(out['groups'][0]['five_hour']['remaining_percent'], 70)
+        calls = self.calls()
+        self.assertEqual([x['argv'] for x in calls], [['login', '--status'], ['usage', '--json']])
+        for x in calls:
+            home = x['env']['HOME']
+            self.assertTrue(home.startswith(str(self.tmpdir)), home)
+            self.assertEqual(x['cwd'], os.path.realpath(home))
+            self.assertEqual(x['token'], c, 'the credential as is, unknown fields included')
+            self.assertEqual((x['token_mode'], x['home_mode']), (0o600, 0o700))
+            self.assertNotIn('settings', x)
+            env = x['env']
+            self.assertEqual((env['NO_COLOR'], env['AGY_CLI_DISABLE_AUTO_UPDATE'], env['XDG_RUNTIME_DIR']), ('1', '1', ''))
+            self.assertEqual(env['XDG_CONFIG_HOME'], os.path.join(home, '.config'))
+            self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'], 'unix:path=' + os.path.join(home, 'disabled-dbus'))
+            for var in ('GOOGLE_CLOUD_PROJECT', 'AGY_AUTH_UNIFIED'):
+                self.assertNotIn(var, env)
+        self.assertEqual(list(self.tmpdir.iterdir()), [], 'the private home is removed')
+
+    def test_gcp_project_settings_and_plan(self):
+        c = self.unified(auth_method='gcp', project_id='p-1', region='EU')
+        del c['user_tier']
+        out = self.usage(c)
+        self.assertEqual(out['plan'], 'PayGo')
+        self.assertEqual(self.calls()[0]['settings'], {'gcp': {'project': 'p-1', 'location': 'eu'}})
+        self.assertEqual(zau.native_plan({'tier_display_name': 'Google AI Pro'}), 'Pro')
+        self.assertEqual(zau.native_plan({'user_tier': 'custom-tier'}), 'custom-tier')
+        self.assertIsNone(zau.native_plan({}))
+
+    def test_another_account_signed_in(self):
+        os.environ['FAKE_AGY_EMAIL'] = 'someone-else@example.com'
+        out = self.usage(self.unified())
+        self.assert_error(out, 'auth', 'Sign in again')
+        self.assertEqual(len(self.calls()), 1, 'usage is not asked for the wrong account')
+        self.assertEqual(out['plan'], 'Ultra')
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_errors(self):
+        self.assert_error(self.usage(cred(unified=True)), 'missing_auth')          # no email to check
+        self.payload.write_text('not json')
+        self.assert_error(self.usage(self.unified()), 'invalid_response')
+        for doc in ({'status': 'ERROR', 'command': {'name': 'usage'}}, {'status': 'SUCCESS', 'command': {'name': 'x'}},
+                    {'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': []}}}):
+            self.payload.write_text(json.dumps(doc))
+            self.assert_error(self.usage(self.unified()), 'unavailable')
+        self.payload.write_text('x' * (zau.MAX_BODY + 1))
+        self.assert_error(self.usage(self.unified()), 'invalid_response')
+        (self.bin / 'agy').unlink()
+        self.assert_error(self.usage(self.unified()), 'unavailable')
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_timeout(self):
+        os.environ['FAKE_AGY_SLEEP'] = '30'
+        with patch.object(zau, 'NATIVE_TIMEOUT', 0.5):
+            start = time.time()
+            self.assert_error(self.usage(self.unified()), 'timeout', 'network')
+        self.assertLess(time.time() - start, 10)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_identity_line(self):
+        m = zau.native_identity_matches
+        self.assertTrue(m('Signed in as U@Example.com (Google AI Ultra)', 'u@example.com'))
+        self.assertTrue(m('  Signed in as <u@example.com>.', 'u@example.com'))
+        self.assertFalse(m('Signed in asu@example.com', 'u@example.com'))
+        self.assertFalse(m('Signed in as v@example.com', 'u@example.com'))
+        self.assertFalse(m('Signed in as u@example.com', ''))
+
+    def test_the_unified_keychain_item_is_read_first(self):
+        store = self.root / 'keychain.json'
+        u, legacy = self.unified(), cred()
+        os.environ['ZORUA_TEST_KEYCHAIN'] = str(store)
+        os.environ.pop('AGY_AUTH_UNIFIED')
+        with patch.object(sys, 'platform', 'darwin'):
+            store.write_text(json.dumps({'gemini/antigravity-unified': json.dumps(u), 'gemini/antigravity': json.dumps(legacy)}))
+            self.assertEqual(zau.read_live_credential(), (u, 'keychain'))
+            with patch.dict(os.environ, {'ZORUA_AGY_UNIFIED': '0'}):
+                self.assertEqual(zau.read_live_credential(), (legacy, 'keychain'))
+            store.write_text(json.dumps({'gemini/antigravity': json.dumps(legacy)}))
+            self.assertEqual(zau.read_live_credential(), (legacy, 'keychain'))
+            with patch.dict(os.environ, {'AGY_AUTH_UNIFIED': '1'}):
+                self.assertEqual(zau.read_live_credential(), (None, None))
+            # A unified item that cannot be read is still agy's: no fallback to the legacy item.
+            with patch.object(zau, '_find_keychain', side_effect=lambda a: ('error', None) if a == 'antigravity-unified'
+                              else ('ok', json.dumps(legacy))):
+                self.assertEqual(zau.read_live_credential(), (None, None))
 
 
 if __name__ == '__main__':

@@ -106,7 +106,7 @@ class Base(unittest.TestCase):
                     'XDG_CONFIG_HOME', 'CX_CONFIG_DIR', 'ZORUA_TEST_KEYCHAIN_FAIL', 'ZORUA_AGY_STORAGE',
                     'AGY_AUTH_CLIENT_ID', 'AGY_AUTH_CLIENT_SECRET', 'AGY_AUTH_GCP_CLIENT_ID',
                     'AGY_AUTH_GCP_CLIENT_SECRET', 'AGY_AUTH_AGY_PATH', 'AGY_AUTH_PROJECT_ID',
-                    'ANTIGRAVITY_PROJECT_ID', 'GEMINI_DEFAULT_PROJECT'):
+                    'ANTIGRAVITY_PROJECT_ID', 'GEMINI_DEFAULT_PROJECT', 'ZORUA_AGY_UNIFIED', 'AGY_AUTH_UNIFIED'):
             os.environ.pop(var, None)
         # A double that cannot run would let the real /usr/bin/security answer instead.
         self.assertEqual(shutil.which('security'), str(bin_dir / 'security'), 'the real security must not be reachable')
@@ -120,6 +120,8 @@ class Base(unittest.TestCase):
         kc = patch.object(self.za, 'KEYCHAIN', True)          # exercise the Keychain path on every OS
         kc.start()
         self.addCleanup(kc.stop)
+        self.za.reset_keychain_account()                      # the Keychain slot is chosen once per run
+        self.addCleanup(self.za.reset_keychain_account)
         vkc = patch.object(zv, 'KEYCHAIN', True)              # the vault key, too (fake Keychain)
         vkc.start()
         self.addCleanup(vkc.stop)
@@ -819,6 +821,103 @@ class Import(Base):
         self.assertIn('failed authentication', out)
         self.assertNotIn('carol@example.com', out)       # emails stay masked
         self.assertFalse(self.store.exists())
+
+
+UNIFIED = 'gemini/antigravity-unified'
+
+
+@NEEDS_VAULT
+class UnifiedKeychain(Base):
+    """Newer agy on macOS keeps its sign-in in the Keychain account antigravity-unified
+    (agy-auth selectKeyringUser): zorua reads, writes and deletes that item when it exists."""
+
+    def setUp(self):
+        Base.setUp(self)
+        mac = patch.object(sys, 'platform', 'darwin')
+        mac.start()
+        self.addCleanup(mac.stop)
+        self.a = cred('1', 'alice@example.com', unified=True)
+        self.b = cred('2', 'bob@example.com', unified=True)
+
+    def put(self, key, raw):
+        data = self.keychain()
+        data[key] = 'go-keyring-base64:' + base64.b64encode(raw.encode()).decode()
+        self.kc.write_text(json.dumps(data))
+
+    def get(self, key):
+        v = self.keychain().get(key)
+        return None if v is None else base64.b64decode(v[len('go-keyring-base64:'):]).decode()
+
+    def save_both(self):
+        """alice and bob saved through the unified item; agy signed in as alice."""
+        self.agy_dir.mkdir(parents=True)
+        for raw, name in ((self.b, 'bob'), (self.a, 'alice')):
+            self.put(UNIFIED, raw)
+            self.token.write_text(raw)
+            self.ok('add', '--agy', name)
+            self.za.reset_keychain_account()                  # each command is a new run
+
+    def test_switch_writes_the_unified_item_only(self):
+        self.save_both()
+        self.assertEqual([a['name'] for a in self.registry()['accounts'] if a['id'] == self.registry()['active']], ['alice'])
+        self.ok('use', 'bob')
+        self.assertEqual(self.get(UNIFIED), self.b)
+        self.assertNotIn(KEY, self.keychain(), 'the legacy item is not created')
+        self.assertEqual(self.token.read_text(), self.b)
+
+    def test_unified_item_wins_over_the_legacy_one(self):
+        self.save_both()
+        self.put(KEY, cred('9', 'old@example.com'))
+        self.za.reset_keychain_account()
+        raw, doc, source = self.za.read_live()
+        self.assertEqual((raw, source), (self.a, 'keychain'))
+        self.ok('use', 'bob')
+        self.assertEqual(self.get(UNIFIED), self.b)
+        self.assertEqual(json.loads(self.get(KEY))['id_token'], json.loads(cred('9', 'old@example.com'))['id_token'])
+
+    def test_the_probe_is_not_repeated(self):
+        self.save_both()
+        calls = []
+        real = self.za._security
+
+        def counting(args, stdin=None):
+            calls.append(args[:1] + args[-1:])
+            return real(args, stdin)
+        with patch.object(self.za, '_security', counting):
+            self.ok('use', 'bob')
+        reads = [c for c in calls if c == ['find-generic-password', 'antigravity-unified']]
+        self.assertEqual(len(reads), 1, calls)
+
+    def test_without_a_unified_item_the_legacy_item_is_used(self):
+        self.sign_in(cred('1', 'alice@example.com'))
+        self.ok('add', '--agy', 'alice')
+        self.assertEqual(self.za.keychain_account(), 'antigravity')
+        self.assertNotIn(UNIFIED, self.keychain())
+
+    def test_overrides(self):
+        self.save_both()
+        for var in ('ZORUA_AGY_UNIFIED', 'AGY_AUTH_UNIFIED'):
+            with patch.dict(os.environ, {var: '0'}):
+                self.za.reset_keychain_account()
+                self.ok('use', 'bob')
+                self.assertEqual(self.get(KEY), self.b, var)
+                self.assertEqual(self.get(UNIFIED), self.a, var)
+            kc = self.keychain()
+            kc.pop(UNIFIED)
+            kc.pop(KEY)
+            self.kc.write_text(json.dumps(kc))
+            with patch.dict(os.environ, {var: '1'}):
+                self.za.reset_keychain_account()
+                self.ok('use', 'alice')
+                self.assertEqual(self.get(UNIFIED), self.a, var)
+                self.assertNotIn(KEY, self.keychain(), var)
+            self.put(UNIFIED, self.a)
+
+    def test_not_on_other_systems(self):
+        self.save_both()
+        with patch.object(sys, 'platform', 'linux'):
+            self.za.reset_keychain_account()
+            self.assertEqual(self.za.keychain_account(), 'antigravity')
 
 
 if __name__ == '__main__':

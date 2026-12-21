@@ -1,7 +1,8 @@
 """Saved sign-ins for the Antigravity CLI (agy).
 
 agy keeps one sign-in per OS user: a JSON credential in the macOS Keychain (service
-"gemini", account "antigravity") mirrored to ~/.gemini/antigravity-cli/antigravity-oauth-token.
+"gemini", account "antigravity", or "antigravity-unified" when newer agy has created that item)
+mirrored to ~/.gemini/antigravity-cli/antigravity-oauth-token.
 zorua saves copies of that credential and writes one back to switch accounts. The format,
 account IDs and switch steps follow agy-auth (github.com/fikrilal/agy-auth), so an account has
 the same ID in both tools and agy-auth's store can be imported.
@@ -45,6 +46,7 @@ import zorua_vault as zv
 
 SERVICE = "gemini"
 KEYCHAIN_ACCOUNT = "antigravity"
+UNIFIED_ACCOUNT = "antigravity-unified"     # newer agy on macOS keeps its sign-in here
 KEEP_BACKUPS = 5
 KEYCHAIN_TIMEOUT = 5
 # `security -i` reads each command into a 4096-byte buffer (see zorua_providers).
@@ -57,6 +59,10 @@ VAULT_PURPOSE = "agy-credential"
 
 # None = decide by platform (macOS only); tests set True/False.
 KEYCHAIN = None
+# The Keychain account this run reads, writes and deletes (keychain_account()), and the probe's
+# read of the unified item, kept for the first keychain_read() so it is not asked twice.
+_slot = None
+_probed = None
 
 
 class AgyError(RuntimeError):
@@ -319,16 +325,68 @@ def _not_found(r):
     return r.returncode == 44 or "could not be found" in (r.stderr or "")
 
 
-def keychain_read():
-    """Return the stored credential text, None when there is no item; raise when the Keychain fails."""
-    r = _security(["find-generic-password", "-s", SERVICE, "-wa", KEYCHAIN_ACCOUNT])
+def unified_override():
+    """ZORUA_AGY_UNIFIED, else agy-auth's AGY_AUTH_UNIFIED: "1" = antigravity-unified, "0" = antigravity,
+    "" = decide (keychain_account)."""
+    for var in ("ZORUA_AGY_UNIFIED", "AGY_AUTH_UNIFIED"):
+        v = os.environ.get(var, "").strip()
+        if v in ("0", "1"):
+            return v
+    return ""
+
+
+def reset_keychain_account():
+    global _slot, _probed
+    _slot = _probed = None
+
+
+def keychain_account():
+    """The Keychain account agy uses, chosen once per run so reads, writes and deletes agree
+    (agy-auth selectKeyringUser). On macOS an antigravity-unified item wins unless it is definitely
+    missing: one that cannot be read may still be the one agy reads. Elsewhere: antigravity."""
+    global _slot, _probed
+    if _slot is None:
+        o = unified_override()
+        if o:
+            _slot = UNIFIED_ACCOUNT if o == "1" else KEYCHAIN_ACCOUNT
+        elif sys.platform == "darwin" and keychain_available():
+            try:
+                _probed = (_keychain_get(UNIFIED_ACCOUNT), None)
+            except AgyError as e:
+                _probed = (None, e)
+            if _probed == (None, None):
+                _probed = None
+                _slot = KEYCHAIN_ACCOUNT
+            else:
+                _slot = UNIFIED_ACCOUNT
+        else:
+            _slot = KEYCHAIN_ACCOUNT
+    return _slot
+
+
+def _keychain_get(account):
+    r = _security(["find-generic-password", "-s", SERVICE, "-wa", account])
     if r is None:
         raise AgyError("macOS Keychain unavailable")
     if r.returncode:
         if _not_found(r):
             return None
         raise AgyError("macOS Keychain read failed (exit %d)" % r.returncode)
-    v = r.stdout.strip()
+    return r.stdout.strip()
+
+
+def keychain_read():
+    """Return the stored credential text, None when there is no item; raise when the Keychain fails."""
+    global _probed
+    account = keychain_account()
+    if _probed is not None and account == UNIFIED_ACCOUNT:
+        (v, err), _probed = _probed, None
+        if err is not None:
+            raise err
+    else:
+        v = _keychain_get(account)
+    if v is None:
+        return None
     # go-keyring's encodings.
     try:
         if v.startswith("go-keyring-encoded:"):
@@ -345,7 +403,7 @@ def keychain_line(raw):
     if isinstance(raw, str):
         raw = raw.encode()
     value = "go-keyring-base64:" + base64.b64encode(raw).decode()
-    line = "add-generic-password -U -s %s -a %s -w %s\n" % (SERVICE, KEYCHAIN_ACCOUNT, value)
+    line = "add-generic-password -U -s %s -a %s -w %s\n" % (SERVICE, keychain_account(), value)
     assert _SAFE_TOKEN.match(value)
     if len(line) > SECURITY_LINE_MAX:
         raise AgyError("credential is too long for the macOS Keychain (%d bytes)" % len(raw))
@@ -359,7 +417,7 @@ def keychain_write(raw):
 
 
 def keychain_delete():
-    r = _security(["delete-generic-password", "-s", SERVICE, "-a", KEYCHAIN_ACCOUNT])
+    r = _security(["delete-generic-password", "-s", SERVICE, "-a", keychain_account()])
     if r is None:
         raise AgyError("macOS Keychain unavailable")
     if r.returncode and not _not_found(r):
